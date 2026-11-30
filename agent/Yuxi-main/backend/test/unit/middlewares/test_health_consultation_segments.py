@@ -220,3 +220,59 @@ def test_general_ready_question_is_not_limited_to_specific_keywords_or_eighty_ch
     assert check("燕麦有哪些成分，怎样搭配合适？")
     assert check("燕麦有哪些成分，" + "希望解释一般食物搭配原则，" * 8 + "怎样理解？")
     assert not check("结合我的档案和过敏记录，燕麦怎么吃？")
+
+
+@pytest.mark.parametrize("snapshot", [False, True])
+def test_segment_callback_accepts_native_fragments_and_core16_monotonic_snapshots(snapshot):
+    """两种实际依赖协议均逐段发布，累计快照重送不能重复公开。"""
+    events = []
+    callback = production.HealthFinalAnswerCallback(events.append, {}, segment_sources={"family": [FIRST_ID]})
+    name = production.submit_consultation_segments.name
+    callback._segment_event(
+        {"event": "content-block-start", "index": 0, "content": {"type": "tool_call_chunk", "name": name}}
+    )
+    first = {"text": "首段🙂", "citations": [{"kind": "family", "id": FIRST_ID}]}
+    second = {"text": "后段", "citations": first["citations"]}
+    wire = json.dumps({"segments": [first, second]})
+    for position, fragment in enumerate(wire, 1):
+        delta = {"type": "tool-call-delta", "args": fragment}
+        if snapshot:
+            delta = {
+                "type": "block-delta",
+                "fields": {"type": "tool_call_chunk", "name": name, "args": wire[:position]},
+            }
+        callback._segment_event({"event": "content-block-delta", "index": 0, "delta": delta})
+        if snapshot:
+            callback._segment_event({"event": "content-block-delta", "index": 0, "delta": delta})
+    callback.segments.finish(production.ConsultationSegmentedAnswer.model_validate_json(wire))
+    assert [item["content"] for item in events] == ["首段🙂", "\n\n后段"]
+
+
+@pytest.mark.parametrize("change", ["rewrite", "name", "index", "mix", "nonstring"])
+def test_snapshot_callback_rejects_protocol_changes_before_appending(change):
+    """旧桥接累计参数不得重写、换工具、换块或混用增量协议。"""
+    callback = production.HealthFinalAnswerCallback(lambda event: None, {}, segment_sources={"family": [FIRST_ID]})
+    name = production.submit_consultation_segments.name
+    callback._segment_event(
+        {"event": "content-block-start", "index": 0, "content": {"type": "tool_call_chunk", "name": name}}
+    )
+    event = {
+        "event": "content-block-delta",
+        "index": 0,
+        "delta": {"type": "block-delta", "fields": {"type": "tool_call_chunk", "name": name, "args": '{"segments":['}},
+    }
+    callback._segment_event(event)
+    raw = callback.segments.raw
+    if change == "rewrite":
+        event["delta"]["fields"]["args"] = '{"changed":['
+    elif change == "name":
+        event["delta"]["fields"]["name"] = "other_tool"
+    elif change == "index":
+        event["index"] = 1
+    elif change == "nonstring":
+        event["delta"]["fields"]["args"] = None
+    else:
+        event["delta"] = {"type": "tool-call-delta", "args": "{"}
+    with pytest.raises(HealthVisionError, match="answer_stream_invalid"):
+        callback._segment_event(event)
+    assert callback.segments.raw == raw

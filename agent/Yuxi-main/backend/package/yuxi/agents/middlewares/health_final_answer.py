@@ -15,7 +15,9 @@ from langgraph.prebuilt.tool_node import ToolRuntime
 from langgraph.types import Command
 
 from yuxi.services.health_evidence_types import (
-    ConsultationAnswer, ConsultationSegmentedAnswer, CONSULTATION_CITATIONS_KEY,
+    ConsultationAnswer,
+    ConsultationSegmentedAnswer,
+    CONSULTATION_CITATIONS_KEY,
 )
 from yuxi.services.health_catalog_policy import food_product_intent
 from yuxi.services.health_vision_types import HealthVisionError
@@ -350,6 +352,7 @@ class HealthFinalAnswerCallback(AsyncCallbackHandler):
             ConsultationSegmentStream(writer, route, segment_sources) if segment_sources is not None else None
         )
         self.segment_block = None
+        self.segment_format = None
 
     async def on_stream_event(self, event, **kwargs):
         """只消费 BaseAgent 的 v3 协议，避免供应商 token 回调和桥接事件重复发布。"""
@@ -386,7 +389,23 @@ class HealthFinalAnswerCallback(AsyncCallbackHandler):
             self.segment_block = event.get("index")
         elif kind == "content-block-delta":
             delta = event.get("delta") or {}
-            if delta.get("type") == "tool-call-delta":
+            fields = delta.get("fields") or {}
+            snapshot = delta.get("type") == "block-delta" and fields.get("type") == "tool_call_chunk"
+            if delta.get("type") == "tool-call-delta" or snapshot:
                 if self.segment_block is None or event.get("index") != self.segment_block:
                     raise HealthVisionError("answer_stream_invalid", "段落工具流不完整", 409)
-                self.segments.feed(delta.get("args"))
+                wire_format = "snapshot" if snapshot else "incremental"
+                if self.segment_format not in {None, wire_format}:
+                    raise HealthVisionError("answer_stream_invalid", "段落工具流格式发生变化", 409)
+                self.segment_format = wire_format
+                args = fields.get("args") if snapshot else delta.get("args")
+                if snapshot:
+                    # core 1.6桥接发送累计参数；只消费稳定前缀后的新增部分。
+                    if (
+                        fields.get("name") != submit_consultation_segments.name
+                        or not isinstance(args, str)
+                        or not args.startswith(self.segments.raw)
+                    ):
+                        raise HealthVisionError("answer_stream_invalid", "累计段落参数发生改写", 409)
+                    args = args[len(self.segments.raw) :]
+                self.segments.feed(args)
