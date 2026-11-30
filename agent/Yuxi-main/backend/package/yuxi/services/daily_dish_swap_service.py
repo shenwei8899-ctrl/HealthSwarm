@@ -8,6 +8,7 @@ from datetime import datetime
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
+from yuxi.services.reference_food_restrictions import coded_recipe_issue, resolve_reference_food_restrictions
 from yuxi.services.health_nutrition_service import input_fingerprint
 from yuxi.services.health_vision_types import HealthVisionError
 from yuxi.services.meal_dish_service import dish_key, freeze_origin, read_origin
@@ -111,46 +112,66 @@ async def replace_dish(uid, family_id, day, data):
 
 async def read_replacement(session, uid, family_id, origin):
     """回读时重验授权锚点、成员资料和新菜谱原文。"""
-    from yuxi.services.reference_meal_plan_service import recipe_document, reference_restriction_conflict
-
+    from yuxi.services.reference_meal_plan_service import (
+        recipe_document,
+        reference_restriction_conflict,
+        require_reference_recipe_evidence,
+    )
     _, _, members, _ = await read_origin(session, uid, family_id, origin["anchor"])
-    context = await meal_context(session, origin["actor_uid"], family_id, origin["date"], origin["meal_type"], members)
+    context, food_restrictions = await replacement_context(session, family_id, origin, members)
     saved = origin["snapshot"]
-    if context["sources"] != saved["context_sources"]:
-        raise HealthVisionError("dish_members_changed", "就餐成员资料已变化，请重新核对餐单", 409)
     dish = copy.deepcopy(saved["dish"])
     doc = await recipe_document(session, dish["file_id"], dish["chunk_id"])
-    require_recipe_quotes(dish, doc)
+    parsed = require_recipe_quotes(dish, doc)
     if any(doc[k] != dish["source"][k] for k in ("kb_id", "file_hash", "chunks_hash")):
         raise HealthVisionError("dish_source_changed", "替换菜谱来源已变化，请重新核对餐单", 409)
     restrictions = saved["restrictions"]
     if reference_restriction_conflict(doc["content"], restrictions):
         raise HealthVisionError("reference_restriction_conflict", "替换菜谱不符合当前成员限制", 422)
-    from yuxi.services.reference_meal_plan_service import reference_meal_media
+    if food_restrictions:
+        require_reference_recipe_evidence(doc["content"], parsed, food_restrictions)
+    from yuxi.services.reference_meal_plan_service import current_reference_products, reference_meal_media
     from yuxi.services.reference_recipe_presentation import attach_recipe_products
 
     meal = {"meal_type": origin["meal_type"], "dishes": [dish], "members": context["members"]}
-    meal = attach_recipe_products(await reference_meal_media(session, meal), saved["product_matches"])
+    products = saved["product_matches"]
+    if food_restrictions and products:
+        products = await current_reference_products(products, food_restrictions)
+    meal = attach_recipe_products(await reference_meal_media(session, meal), products)
     source = {
         "meals": [meal],
         "members": context["members"],
         "source_owner": origin["actor_uid"],
         "product_matches": saved["product_matches"],
         "purchase_gaps": saved["purchase_gaps"],
+        **({"food_restrictions": food_restrictions} if food_restrictions else {}),
     }
     return meal["dishes"][0], meal, context["members"], source
+
+
+async def replacement_context(session, family_id, origin, members):
+    """展示和采购共享替换菜当前成员资料及限制编码校验。"""
+    context = await meal_context(session, origin["actor_uid"], family_id, origin["date"], origin["meal_type"], members)
+    saved = origin["snapshot"]
+    if {"memory": {}, **context["sources"]} != {"memory": {}, **saved["context_sources"]}:
+        raise HealthVisionError("dish_members_changed", "就餐成员资料已变化，请重新核对餐单", 409)
+    food_restrictions = await resolve_reference_food_restrictions(context["members"])
+    if food_restrictions != saved.get("food_restrictions", []):
+        raise HealthVisionError("dish_members_changed", "食材限制编码已变化，请重新核对餐单", 409)
+    return context, food_restrictions
 
 
 async def plan_candidates(session, uid, family_id, plan, *, meal_type=None, dish_key_filter=None):
     """每餐只为真实参考菜寻找同类型替代，不更改其他菜的验重规则。"""
     from yuxi.repositories.reference_variety_repository import reference_history
-    from yuxi.services.daily_commerce_service import current_product_catalog
+    from yuxi.services.daily_commerce_service import current_product_catalog, group_catalog_products
     from yuxi.services.reference_meal_plan_service import (
         recipe_document,
         reference_member_restrictions,
         reference_restriction_conflict,
         unverified_reference_restrictions,
         reference_recipe_media,
+        eligible_reference_skus,
     )
     from yuxi.services.reference_recipe_index import reference_recipe_rows
     from yuxi.services.reference_recipe_variety import variety_context, dish_keys
@@ -184,7 +205,10 @@ async def plan_candidates(session, uid, family_id, plan, *, meal_type=None, dish
             result.append({"meal_type": meal["meal_type"], "dishes": []})
             continue
         context = await meal_context(session, uid, family_id, plan["date"], meal["meal_type"], meal["members"])
-        restrictions = reference_member_restrictions(context["members"]) + context.get("memory_restrictions", [])
+        food_restrictions = await resolve_reference_food_restrictions(context["members"])
+        restrictions = reference_member_restrictions(context["members"], food_restrictions) + context.get(
+            "memory_restrictions", []
+        )
         policy = variety_context(
             await reference_history(session, context["selection"]), context["selection"], context["members"]
         )
@@ -195,6 +219,11 @@ async def plan_candidates(session, uid, family_id, plan, *, meal_type=None, dish
             if not unverified_reference_restrictions(restrictions)
             and not reference_restriction_conflict(str(p), restrictions)
         ]
+        if food_restrictions:
+            eligible = eligible_reference_skus(
+                [sku for product in safe_products for sku in product["skus"]], food_restrictions
+            )
+            safe_products = group_catalog_products(eligible)
         from yuxi.services.reference_recipe_matching import ReferenceProductIndex
 
         product_index = ReferenceProductIndex(safe_products)
@@ -218,6 +247,7 @@ async def plan_candidates(session, uid, family_id, plan, *, meal_type=None, dish
                     policy,
                     product_index=product_index,
                     match_cache=match_cache,
+                    food_restrictions=food_restrictions,
                 )
                 for candidate in ranked:
                     keys = dish_keys(candidate["dish"])
@@ -232,10 +262,12 @@ async def plan_candidates(session, uid, family_id, plan, *, meal_type=None, dish
                     if reference_restriction_conflict(doc["content"], restrictions):
                         continue
                     try:
-                        require_recipe_quotes(candidate["dish"], doc)
+                        parsed = require_recipe_quotes(candidate["dish"], doc)
                     except HealthVisionError as error:
                         if error.code != "swap_recipe_changed":
                             raise
+                        continue
+                    if coded_recipe_issue(doc["content"], parsed, food_restrictions):
                         continue
                     from yuxi.services.reference_recipe_presentation import recipe_image_address
 
@@ -247,6 +279,7 @@ async def plan_candidates(session, uid, family_id, plan, *, meal_type=None, dish
                         "dish": candidate["dish"],
                         "context_sources": context["sources"],
                         "restrictions": restrictions,
+                        **({"food_restrictions": food_restrictions} if food_restrictions else {}),
                     }
                     candidate["candidate_id"] = input_fingerprint(
                         {
@@ -258,6 +291,7 @@ async def plan_candidates(session, uid, family_id, plan, *, meal_type=None, dish
                             "original": dish_key(original),
                             "source": candidate["dish"]["source"],
                             "context": context["sources"],
+                            **({"food_restrictions": food_restrictions} if food_restrictions else {}),
                         }
                     )
                     candidates.append(candidate)
@@ -277,7 +311,9 @@ def prepared_swap_documents(rows):
     return tuple(prepare_reference_documents(rows, include_recall=False))
 
 
-def rank_candidates(original, documents, products, restrictions, policy, *, product_index=None, match_cache=None):
+def rank_candidates(
+    original, documents, products, restrictions, policy, *, product_index=None, match_cache=None, food_restrictions=()
+):
     """只按菜品类型和现实准备条件排序，不读取热量或营养数据。"""
     from yuxi.services.reference_meal_plan_service import reference_restriction_conflict, reference_product_group
     from yuxi.services.reference_recipe_matching import ReferenceProductIndex, reference_ingredient_matches
@@ -306,6 +342,8 @@ def rank_candidates(original, documents, products, restrictions, policy, *, prod
             "nutrition_status": "not_calculated",
         }
         if dish_keys(dish) & policy["excluded"] or reference_restriction_conflict(document["content"], restrictions):
+            continue
+        if coded_recipe_issue(document["content"], parsed, food_restrictions):
             continue
         minutes = explicit_minutes(document["content"])
         if minutes:
@@ -443,6 +481,7 @@ def require_recipe_quotes(dish, document):
         or list(parsed.steps) != dish["steps"]
     ):
         raise HealthVisionError("swap_recipe_changed", "候选食材或做法与完整原文不一致，请刷新候选", 409)
+    return parsed
 
 
 def require_today(day):

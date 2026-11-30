@@ -76,6 +76,12 @@ async def search_shop_catalog(query: str, offset: int, category_codes: list[str]
 
 
 async def lookup_restriction_codes(names: list[str]) -> dict[str, str | None]:
+    """兼容只需要编码的咨询商品查询。"""
+    matches = await lookup_restriction_ingredients(names)
+    return {name: item["code"] if item else None for name, item in matches.items()}
+
+
+async def lookup_restriction_ingredients(names: list[str], *, include_aliases=False) -> dict[str, dict | None]:
     """按商城当前食材名及有效别名解析限制，歧义项保持未知。"""
     if not names:
         return {}
@@ -85,7 +91,12 @@ async def lookup_restriction_codes(names: list[str]) -> dict[str, str | None]:
     connection = None
     try:
         connection = await asyncpg.connect(dsn=dsn, timeout=3, command_timeout=5)
-        async with connection.transaction(readonly=True):
+        transaction = (
+            connection.transaction(isolation="repeatable_read", readonly=True)
+            if include_aliases
+            else connection.transaction(readonly=True)
+        )
+        async with transaction:
             rows = await connection.fetch(
                 """
                 SELECT lower(regexp_replace(term, '[[:space:]]+', '', 'g')) AS name, ingredient_code
@@ -103,16 +114,36 @@ async def lookup_restriction_codes(names: list[str]) -> dict[str, str | None]:
                 """,
                 names,
             )
+            aliases = {}
+            if include_aliases and rows:
+                aliases = dict(
+                    (
+                        row["ingredient_code"],
+                        row["terms"],
+                    )
+                    for row in await connection.fetch(
+                        """
+                        SELECT i.ingredient_code, ARRAY[i.name] || COALESCE(
+                            array_agg(a.alias ORDER BY a.alias) FILTER (WHERE a.alias IS NOT NULL), ARRAY[]::varchar[]
+                        ) AS terms
+                        FROM fa_shop_ingredient AS i
+                        LEFT JOIN fa_shop_ingredient_alias AS a ON i.id = a.ingredient_id AND a.status = 'normal'
+                        WHERE i.ingredient_code = ANY($1::text[]) AND i.status = 'normal' AND i.deletetime IS NULL
+                        GROUP BY i.id
+                        """,
+                        sorted({row["ingredient_code"] for row in rows}),
+                    )
+                )
     except (asyncpg.PostgresError, OSError, TimeoutError, ValueError):
         raise HealthVisionError("commerce_unavailable", "商城食材限制暂时无法核对", 503) from None
     finally:
         if connection is not None:
             await connection.close()
-    codes: dict[str, str | None] = {}
+    codes: dict[str, dict | None] = {}
     for row in rows:
         name, code = row["name"], row["ingredient_code"]
         if name not in codes:
-            codes[name] = code
-        elif codes[name] != code:
+            codes[name] = {"code": code, "aliases": aliases.get(code, [])}
+        elif codes[name] is not None and codes[name]["code"] != code:
             codes[name] = None
     return codes

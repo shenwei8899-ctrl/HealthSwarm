@@ -114,6 +114,8 @@ async def scoped_purchase(uid, family_id, day, meal_type, version, keys, *, publ
     )
     if not publish:
         return result
+    if not items:
+        raise HealthVisionError("dish_stock_missing", "暂无符合当前限制的已核对商品", 409)
     expiry = datetime.combine(day + timedelta(days=1), day_time.min, ZoneInfo("Asia/Shanghai"))
     if expiry.timestamp() <= time.time():
         raise HealthVisionError("purchase_expired", "该餐单已过期，请打开今日餐单", 410)
@@ -336,7 +338,7 @@ async def read_origin(session, uid, family_id, origin):
 
         decorated = await reference_meal_media(session, {"dishes": [dish]})
         if source.get("product_matches"):
-            products = await current_reference_products(source["product_matches"])
+            products = await current_reference_products(source["product_matches"], source.get("food_restrictions", []))
         else:
             current = await current_reference_items(source.get("purchase_items", []))
             products = [
@@ -462,6 +464,8 @@ async def purchase_items(session, uid, family_id, dishes, catalog, *, resolved=N
         fractions[sid] = Decimal(entry["quantity"]) + (mass / net if mass and net else 0)
     items = selection_packages(requirements, catalog, fractions)
     if not items:
+        if items == [] and gaps and resolved and any(source.get("food_restrictions") for _, _, _, source in resolved):
+            return items, requirements, gaps
         raise HealthVisionError("dish_stock_missing", "所选菜品的食材暂时无法配齐，请稍后再试", 409)
     if resolved is not None:
         validate_purchase_restrictions(resolved, [item["sku"] for item in items])
@@ -474,16 +478,22 @@ def validate_purchase_restrictions(resolved, skus):
         reference_member_restrictions,
         reference_product_composition,
         reference_restriction_conflict,
+        require_reference_sku_evidence,
     )
 
+    food_restrictions = [
+        rule for _, _, _, source in resolved for rule in source.get("food_restrictions", [])
+    ]
     restrictions = [
         restriction
         for _, _, members, source in resolved
-        for restriction in reference_member_restrictions(members) + source.get("purchase_restrictions", [])
+        for restriction in reference_member_restrictions(members, source.get("food_restrictions", []))
+        + source.get("purchase_restrictions", [])
     ]
     for sku in skus:
         if reference_restriction_conflict(reference_product_composition(sku), restrictions):
             raise HealthVisionError("reference_restriction_conflict", "采购商品含当前明确限制的成分", 422)
+        require_reference_sku_evidence(sku, food_restrictions)
 
 
 def reference_product_packages(original, source, catalog):
@@ -495,11 +505,16 @@ def reference_product_packages(original, source, catalog):
         reference_product_composition,
         reference_restriction_conflict,
         same_reference_product_information,
+        eligible_reference_skus,
     )
 
     ingredients = set(original["ingredients"])
-    current = {str(p["product_id"]): p for p in group_catalog_products(catalog["items"])}
-    restrictions = reference_member_restrictions(source.get("members", [])) + source.get("purchase_restrictions", [])
+    food_restrictions = source.get("food_restrictions", [])
+    eligible = eligible_reference_skus(catalog["items"], food_restrictions)
+    current = {str(p["product_id"]): p for p in group_catalog_products(eligible)}
+    restrictions = reference_member_restrictions(source.get("members", []), food_restrictions) + source.get(
+        "purchase_restrictions", []
+    )
     result = []
     for saved in source.get("product_matches", []):
         refs = [ref for ref in saved["ingredient_refs"] if ref in ingredients]
@@ -538,6 +553,7 @@ def reference_product_packages(original, source, catalog):
 def _scoped_reference_gaps(original, source):
     """只投影本菜已保存且合法的自备或可选决定，不生成商品映射。"""
     from yuxi.services.reference_cooking_water import cooking_water
+    from yuxi.services.reference_food_restrictions import UNVERIFIED_REFERENCE_SKU_DETAIL
     from yuxi.services.reference_recipe_matching import optional_reference_ingredient
 
     ingredients = original["ingredients"]
@@ -564,6 +580,8 @@ def _scoped_reference_gaps(original, source):
                 if reason == "no_match"
                 else "自行购买，暂无价格：请核对菜谱中的具体品种、形态和用量。"
             )
+            if source.get("food_restrictions"):
+                detail = UNVERIFIED_REFERENCE_SKU_DETAIL
         else:
             raise HealthVisionError("dish_ingredients_missing", "食材缺口说明与原谱不一致，请重新核对餐单", 409)
         result.append(

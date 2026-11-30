@@ -286,7 +286,11 @@ async def test_replacement_purchase_requires_current_anchor_and_profile(monkeypa
         "dish_key": "fish",
     }
     dish = {"dish_key": "new", "file_id": "new", "ingredients": ["鱼"]}
-    saved = {"dish": dish, "context_sources": {"profile": "v1"}, "product_matches": []}
+    food_rule = {"code": "ING-PEANUT", "aliases": ["花生", "落花生"]}
+    saved = {
+        "dish": dish, "context_sources": {"profile": "v1"}, "product_matches": [],
+        "restrictions": ["牛肉"], "food_restrictions": [food_rule],
+    }
     origin = {
         "source": {"kind": "replacement"},
         "anchor": anchor,
@@ -297,16 +301,24 @@ async def test_replacement_purchase_requires_current_anchor_and_profile(monkeypa
     }
     context = {"sources": {"profile": "v1", "memory": {}}, "members": [{"id": "self"}]}
     monkeypatch.setattr(swap, "meal_context", AsyncMock(return_value=context))
+    resolve = AsyncMock(return_value=[food_rule])
+    monkeypatch.setattr(swap, "resolve_reference_food_restrictions", resolve)
     metadata = AsyncMock()
     monkeypatch.setattr(source, "recipe_metadata", metadata)
     cache = {
         ("reference", "original"): {
             "meals": [{"meal_type": "dinner", "dishes": [{"dish_key": "fish"}]}],
             "members": [{"id": "self"}],
+            "purchase_restrictions": [],
         }
     }
     result = await source.purchase_origin(None, "self", "family", origin, cache)
     assert result[0] == dish and result[3]["product_matches"] == []
+    assert result[3]["purchase_restrictions"] == ["牛肉"]
+    metadata.assert_awaited_with(None, dish, ["牛肉"], [food_rule])
+    resolve.return_value = [{**food_rule, "aliases": ["花生"]}]
+    with pytest.raises(HealthVisionError, match="食材限制编码已变化"):
+        await source.purchase_origin(None, "self", "family", origin, cache)
     context["sources"] = {"profile": "v2"}
     with pytest.raises(HealthVisionError, match="就餐成员资料"):
         await source.purchase_origin(None, "self", "family", origin, cache)

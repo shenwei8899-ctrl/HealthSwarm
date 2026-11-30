@@ -1322,6 +1322,87 @@ async def test_unverified_restrictions_block_recipe_and_product_saves(
         assert await db.scalar(select(func.count()).select_from(HealthInitialPlanPreview)) == 0
 
 
+async def test_catalog_ingredient_codes_drive_reference_recipe_and_purchase_evidence(family_profile_http, monkeypatch):
+    from yuxi.services import reference_recipe_presentation
+
+    current = await setup_reference(family_profile_http, monkeypatch, allergens=["花生过敏"])
+    client, sessions, users, _, _, choice = current
+    monkeypatch.setattr(reference_recipe_presentation, "generated_recipe_image", AsyncMock(return_value={}))
+    async with sessions.begin() as db:
+        schema = await db.scalar(text("SELECT current_schema()"))
+        await db.execute(text("""
+            CREATE TABLE fa_shop_ingredient (
+                id bigint PRIMARY KEY, name varchar NOT NULL, ingredient_code varchar NOT NULL,
+                status varchar NOT NULL, deletetime bigint
+            )
+        """))
+        await db.execute(text("""
+            CREATE TABLE fa_shop_ingredient_alias (
+                ingredient_id bigint NOT NULL, alias varchar NOT NULL, status varchar NOT NULL
+            )
+        """))
+        await db.execute(
+            text("INSERT INTO fa_shop_ingredient VALUES (1, '花生', 'ING-PEANUT', 'normal', NULL)")
+        )
+        await db.execute(
+            text("INSERT INTO fa_shop_ingredient_alias VALUES (1, '落花生', 'normal')")
+        )
+    catalog_url = sessions.kw["bind"].url.set(drivername="postgresql").update_query_dict({"search_path": schema})
+    monkeypatch.setenv("HEALTH_COMMERCE_SEARCH_DSN", catalog_url.render_as_string(hide_password=False))
+    for file_id, ingredient in [("peanut-recipe", "落花生10克"), ("unknown-recipe", "复合酱2勺")]:
+        await add_recipe(current, file_id, "烹饪菜谱｜清粥-" + file_id + ".md",
+                         TEXT.replace("大米100克", ingredient))
+
+    entry = await bind_reference(current, daily_base_version=0)
+    assert entry.status_code == 200, entry.text
+    context = await running_context(current, entry.json()["thread_id"])
+    context_data = await service.get_reference_context(context)
+    assert context_data["restriction_verification"]["status"] == "supported_terms"
+    assert "food_codes_hash" in context_data["restriction_verification"]
+    products = await service.find_reference_products(context, ["grain"])
+    assert products["catalog"] == [] and products["products"] == []
+    search = await service.search_reference_recipes(context, "清粥")
+    assert {item["file_id"] for item in search["items"]} == {"reference-file"}
+    assert search["items"][0]["purchase_status"] == "has_gaps"
+    assert all(not match.get("sku_id") for match in search["items"][0]["ingredient_matches"])
+    await receipt(sessions, context, "search_reference_recipes", search)
+    opened = await service.read_reference_recipe(context, "reference-file", "reference-chunk")
+    await receipt(sessions, context, "read_reference_recipe", opened)
+    plan = await service.save_reference_plan(context, {
+        "meals": [{"meal_type": "breakfast", "dishes": [{
+            "file_id": "reference-file", "chunk_id": "reference-chunk",
+            "name": "清粥", "ingredients": ["大米100克"], "steps": ["加水煮熟"],
+        }]}],
+        "purchase_gaps": [{"ingredient": "大米100克", "reason": "no_match", "detail": "配料资料待核对"}],
+    })
+    assert plan["food_restrictions"][0]["code"] == "ING-PEANUT"
+    assert plan["product_matches"] == [] and plan["purchase_status"] == "partial"
+    assert "暂无已核对" in plan["purchase_gaps"][0]["detail"]
+    await receipt(sessions, context, "save_reference_meal_plan", plan)
+    await complete(current, context, plan)
+    family_id, day = choice["family_id"], choice["plan_date"]
+    response = await client.get(f"/api/family/{family_id}/daily-meal-plans/{day}", headers=users["self"])
+    assert response.status_code == 200, response.text
+    assert response.json()["version"] == 1
+    options = response.json()["purchase_options"]
+    assert len(options) == 1 and options[0]["items"] == []
+    assert "暂无已核对" in options[0]["gaps"][0]["detail"]
+    with pytest.raises(HealthVisionError, match="reference_items_missing"):
+        await service.publish_reference_purchase("self", plan["preview_id"])
+
+    modern_entry = await bind_reference(current, legacy=False, daily_base_version=1)
+    assert modern_entry.status_code == 200, modern_entry.text
+    modern = await running_context(current, modern_entry.json()["thread_id"])
+    modern_search = await service.search_reference_recipes(modern, "清粥")
+    assert modern_search["status"] == "ok"
+    assert not {"peanut-recipe", "unknown-recipe"} & {item["file_id"] for item in modern_search["items"]}
+
+    async with sessions.begin() as db:
+        await db.execute(text("UPDATE fa_shop_ingredient_alias SET status='disabled' WHERE alias='落花生'"))
+    stale = await client.get(f"{ROOT}/reference-meal-plans/{plan['preview_id']}", headers=users["self"])
+    assert stale.status_code == 410, stale.text
+
+
 async def test_unverified_restriction_does_not_hide_quote_or_profile_failure(family_profile_http, monkeypatch):
     """未核实限制之前仍保留具体引文失败与当前资料授权检查。"""
     current = await setup_reference(family_profile_http, monkeypatch, allergens=["鸡蛋"])
@@ -2512,3 +2593,119 @@ async def test_postgres_reference_context_selects_authorized_health_topic(family
     async with sessions() as db:
         with pytest.raises(HealthVisionError, match="source_invalidated"):
             await kb.validate_reference_health_guidance(db, payload["members"], guidance)
+
+async def test_coded_restrictions_on_active_postgres_recipe_catalog(family_profile_http, monkeypatch):
+    from yuxi.services.reference_meal_selection_service import assemble_reference_selection
+
+    current = await setup_reference(family_profile_http, monkeypatch, allergens=["花生过敏"])
+    client, sessions, users, _, _, selection = current
+    monkeypatch.setenv("HEALTH_REFERENCE_RECIPE_SOURCE", "postgres")
+    async with sessions.begin() as db:
+        assert (await db.scalar(text("SELECT current_database()"))).endswith("_test")
+        schema = await db.scalar(text("SELECT current_schema()"))
+        await db.execute(text("""
+            CREATE TABLE fa_shop_ingredient (
+                id bigint PRIMARY KEY, name varchar, ingredient_code varchar, status varchar, deletetime bigint
+            )
+        """))
+        await db.execute(text("""
+            CREATE TABLE fa_shop_ingredient_alias (ingredient_id bigint, alias varchar, status varchar)
+        """))
+        await db.execute(text("INSERT INTO fa_shop_ingredient VALUES (1,'花生','ING-PEANUT','normal',NULL)"))
+        await db.execute(text("INSERT INTO fa_shop_ingredient_alias VALUES (1,'落花生','normal')"))
+        await db.execute(text("CREATE SCHEMA recipe_catalog"))
+        await db.execute(text("""
+            CREATE TABLE recipe_catalog.recipes (
+              id text PRIMARY KEY, name text, ingredients jsonb, steps jsonb, image_bytes bytea,
+              image_mime text, image_label text, image_sha256 char(64)
+            )
+        """))
+        await db.execute(text("""
+            CREATE TABLE recipe_catalog.reference_recipe_ingredient (
+              recipe_id text, position int, raw_text text, PRIMARY KEY (recipe_id, position)
+            )
+        """))
+        cook = "压成米饼，在锅中煎熟。"
+        for key, title, ingredients, steps in [
+            ("clean", "煎米饼", ["大米 100克", "水 50毫升"], [cook]),
+            ("allergen", "花生米饼", ["大米 100克", "落花生 2克"], [cook]),
+            ("unclear", "酱料米饼", ["大米 100克", "自制酱 2勺"], [cook]),
+            ("extra-sauce", "拌米饼", ["大米 100克", "水 50毫升"], [cook, "淋上自制复合酱后食用。"]),
+        ]:
+            await db.execute(text("""
+                INSERT INTO recipe_catalog.recipes VALUES
+                (:id, :title, CAST(:ingredients AS jsonb), CAST(:steps AS jsonb), NULL, NULL, NULL, NULL)
+            """), {"id": key, "title": title, "ingredients": json.dumps(ingredients),
+                    "steps": json.dumps(steps)})
+            for position, raw in enumerate(ingredients):
+                await db.execute(text("""
+                    INSERT INTO recipe_catalog.reference_recipe_ingredient VALUES (:id, :position, :raw)
+                """), {"id": key, "position": position, "raw": raw})
+    url = sessions.kw["bind"].url.set(drivername="postgresql").update_query_dict({"search_path": schema})
+    monkeypatch.setenv("HEALTH_COMMERCE_SEARCH_DSN", url.render_as_string(hide_password=False))
+    try:
+        bound = await bind_reference(current, legacy=False, requested_dish_count=1, daily_base_version=0)
+        assert bound.is_success, bound.text
+        context = await running_context(current, bound.json()["thread_id"], read_products=False)
+        rule = (await service.get_reference_context(context))["restriction_verification"]
+        assert rule["status"] == "supported_terms"
+        assert rule["food_codes_hash"]
+        flexible = await service.search_reference_recipes(context, "米饼")
+        assert [row["recipe_id"] for row in flexible["items"]] == ["clean"]
+        assert flexible["items"][0]["purchase_status"] == "has_gaps"
+        strict = await service.search_reference_recipes(context, "米饼", market_only=True)
+        assert strict["items"] == []
+        assert strict["coverage_gaps"][0]["reason"] == "market_supply"
+        await receipt(sessions, context, "search_reference_recipes", flexible)
+        opened = await service.read_reference_recipe(context, "pg:clean", "recipe_catalog")
+        assert opened["recipe_id"] == "clean" and opened["recipe_check"]["name"] == "煎米饼"
+        await receipt(sessions, context, "read_reference_recipe", opened)
+        portions = [{"position": 0, "amount": 80, "unit": "克"}]
+        draft = await assemble_reference_selection(context, {
+            "use_read_recipes": True,
+            "auto_purchase_matches": True,
+            "meals": [{"meal_type": "breakfast", "dishes": [{
+                "recipe_option": opened["recipe_option"],
+                "serving_suggestion": {
+                    "ingredient_amounts": portions,
+                    "members": [
+                        {"member_id": member, "cooked_grams": 90, "description": "按实际大小分取米饼",
+                         "ingredient_amounts": portions}
+                        for member in selection["participant_ids"]
+                    ],
+                },
+            }]}],
+        })
+        saved = await service.save_reference_plan(context, draft)
+        assert saved["food_restrictions"][0]["code"] == "ING-PEANUT"
+        await receipt(sessions, context, "save_reference_meal_plan", saved)
+        await complete(current, context, saved)
+        path = f"/api/family/{selection['family_id']}/daily-meal-plans/{selection['plan_date']}"
+        displayed = await client.get(path, headers=users["self"])
+        assert displayed.is_success, displayed.text
+        body = displayed.json()
+        assert body["version"] == 1 and body["meals"][0]["meal"]["dishes"][0]["name"] == "煎米饼"
+        assert body["purchase_options"][0]["items"] == []
+        monkeypatch.setattr("yuxi.services.daily_commerce_service.current_catalog", service.current_catalog)
+        publish = AsyncMock(side_effect=AssertionError("空商品列表不能发布到商城"))
+        monkeypatch.setattr("yuxi.services.daily_commerce_service.commerce_request", publish)
+        purchase_path = path + "/meals/breakfast/purchase"
+        params = {"version": body["version"]}
+        purchase = await client.get(purchase_path, params=params, headers=users["self"])
+        assert purchase.is_success, purchase.text
+        selection_purchase = purchase.json()["purchase"]
+        assert selection_purchase["available"] is False and selection_purchase["items"] == []
+        assert any("暂无已核对" in gap["detail"] for gap in selection_purchase["gaps"])
+        rejected = await client.post(purchase_path, json=params, headers=users["self"])
+        assert rejected.status_code == 409 and "dish_stock_missing" in rejected.text
+        publish.assert_not_awaited()
+        with pytest.raises(HealthVisionError, match="reference_items_missing"):
+            await service.publish_reference_purchase("self", saved["preview_id"])
+
+        async with sessions.begin() as db:
+            await db.execute(text("UPDATE fa_shop_ingredient_alias SET status='disabled' WHERE alias='落花生'"))
+        stale = await client.get(purchase_path, params=params, headers=users["self"])
+        assert stale.status_code == 410 and "食材限制编码已变化" in stale.text
+    finally:
+        async with sessions.begin() as db:
+            await db.execute(text("DROP SCHEMA recipe_catalog CASCADE"))

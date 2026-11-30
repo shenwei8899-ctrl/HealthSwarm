@@ -365,6 +365,11 @@ def rank_prepared_reference_recipes(
         if document["source"]["file_id"] in excluded_file_ids:
             continue
         title, content = document["title"], document["content"]
+        if variety and variety.get("food_restrictions"):
+            from yuxi.services.reference_food_restrictions import coded_recipe_issue
+
+            if coded_recipe_issue(content, document["parsed"], variety["food_restrictions"]):
+                continue
         if variety and variety.get("restrictions"):
             from yuxi.services.reference_meal_plan_service import reference_restriction_conflict
 

@@ -238,6 +238,48 @@ def test_literal_conflict_remains_positive_even_when_other_names_are_unverified(
     assert reference_restriction_conflict("配料含" + restriction, [restriction, "待核实限制"]) is True
 
 
+@pytest.mark.asyncio
+async def test_single_ingredient_codes_preserve_field_and_filter_recipe_evidence(monkeypatch):
+    from yuxi.services import reference_food_restrictions as rules, reference_meal_plan_service as service
+    from yuxi.services.reference_recipe_matching import parse_reference_recipe
+
+    lookup = AsyncMock(return_value={
+        "花生": {"code": "ING-PEANUT", "aliases": ["花生", "落花生", "peanut"]},
+        "牛奶": None,
+    })
+    monkeypatch.setattr(rules, "lookup_restriction_ingredients", lookup)
+    members = [{"id": "self", "allergens": ["花生过敏", "牛奶"], "intolerances": ["乳糖不耐受"],
+                "doctor_instructions": "控制盐摄入"}]
+    resolved = await rules.resolve_reference_food_restrictions(members)
+    lookup.assert_awaited_once_with(["牛奶", "花生"], include_aliases=True)
+    assert [(x["field"], x["raw"], x["code"]) for x in resolved] == [("allergens", "花生过敏", "ING-PEANUT")]
+    assert set(service.reference_member_restrictions(members, resolved)) == {"牛奶", "乳糖不耐受", "控制盐摄入"}
+    clean = "# 清粥\n\n## 食材\n- 大米100克\n\n## 做法\n1. 加水煮熟\n"
+    assert rules.coded_recipe_issue(clean, parse_reference_recipe(clean), resolved) is None
+    for ingredient in ("落花生10克", "crushed peanuts"):
+        conflict = clean.replace("加水煮熟", "拌入" + ingredient)
+        assert rules.coded_recipe_issue(conflict, parse_reference_recipe(conflict), resolved) == "conflict"
+    for plain, compound in [
+        ("大米100克", "自制复合酱2勺"),
+        ("加水煮熟", "淋上自制复合酱后食用"),
+        ("加水煮熟", "Mix with some house sauce."),
+    ]:
+        unknown = clean.replace(plain, compound)
+        assert rules.coded_recipe_issue(unknown, parse_reference_recipe(unknown), resolved) == "unverified"
+
+    reported_sku = {
+        "allergen_information_status": "recorded_unreviewed",
+        "data_completeness": "complete",
+        "ingredients": [{"ingredient_code": "RICE", "review_status": "approved", "role": "primary"}],
+        "allergen_codes": [],
+    }
+    assert rules.coded_sku_issue(reported_sku, resolved) == "unverified"
+    assert rules.coded_sku_issue({**reported_sku, "allergen_codes": ["ING-PEANUT"]}, resolved) == "conflict"
+    avoidance = [{**resolved[0], "field": "avoidances"}]
+    assert rules.coded_sku_issue(reported_sku, avoidance) is None
+    assert rules.coded_sku_issue({**reported_sku, "ingredients": []}, avoidance) == "unverified"
+
+
 def test_doctor_instruction_cannot_be_ignored_when_not_interpretable():
     """自由医嘱没有受控解释，不能只因食材未命中文字就保存。"""
     with pytest.raises(HealthVisionError, match="reference_restriction_unverified"):

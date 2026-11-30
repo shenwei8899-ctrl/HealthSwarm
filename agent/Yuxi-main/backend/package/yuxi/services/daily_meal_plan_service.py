@@ -192,7 +192,9 @@ async def read_current_plan(uid, family_id, day, session=None):
 
                 if key not in display_reference_items:
                     if source.get("product_matches"):
-                        display_reference_items[key] = await current_reference_products(source["product_matches"])
+                        display_reference_items[key] = await current_reference_products(
+                            source["product_matches"], source.get("food_restrictions", [])
+                        )
                     else:
                         current_products = await current_reference_items(source.get("purchase_items", []))
                         display_reference_items[key] = [

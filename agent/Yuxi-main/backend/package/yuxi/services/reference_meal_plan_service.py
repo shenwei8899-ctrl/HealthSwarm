@@ -22,8 +22,15 @@ from yuxi.services.reference_cooking_water import cooking_water
 from yuxi.services.reference_catalog_recipe import (
     CATALOG_PREFIX,
     CATALOG_SOURCE,
+    catalog_recipe_text,
     freeze_catalog_cover,
     read_catalog_document,
+)
+from yuxi.services.reference_food_restrictions import (
+    UNVERIFIED_REFERENCE_SKU_DETAIL,
+    coded_recipe_issue,
+    coded_sku_issue,
+    resolve_reference_food_restrictions,
 )
 from yuxi.services.reference_recipe_matching import (
     ingredient_food_for_products,
@@ -237,8 +244,9 @@ async def get_reference_context(context):
         from yuxi.services.health_memory_context_service import memory_restrictions_for_plan
 
         memory_restrictions = await memory_restrictions_for_plan(session, run, binding, current)
+    food_restrictions = await resolve_reference_food_restrictions(current["members"])
     unverified = unverified_reference_restrictions(
-        reference_member_restrictions(current["members"]) + memory_restrictions
+        reference_member_restrictions(current["members"], food_restrictions) + memory_restrictions
     )
     categories = None if modern or unverified else await reference_catalog_categories()
     guidance = {}
@@ -279,7 +287,8 @@ async def get_reference_context(context):
         "restriction_verification": {
             "status": "needs_verification" if unverified else "supported_terms",
             "unverified_restrictions": unverified,
-            "notice": "仅现有有限牛羊肉名称可核对；其他硬限制及未完整解释的自述须先核实，不能据未命中判定无冲突。",
+            "notice": "按当前目录能识别的食材与原文逐项核对。未识别限制或成分资料不足仍须核实。",
+            **({"food_codes_hash": input_fingerprint(food_restrictions)} if food_restrictions else {}),
         },
         **({"categories": categories["items"], "catalog_version": categories["catalog_version"]} if categories else {}),
         "commerce_notice": None,
@@ -318,7 +327,7 @@ async def find_reference_products(context, category_codes=None):
     """按本 Run 已读分类查商品；商品负责匹配，规格只作为可选项返回。"""
     async with pg_manager.get_async_session_context() as session:
         run, binding = await require_planner_run(session, context)
-        await bound_reference_context(session, context.uid, binding)
+        current = await bound_reference_context(session, context.uid, binding)
         receipts = await tool_payloads(session, run, "get_reference_plan_context")
         if not receipts:
             raise HealthVisionError("reference_receipt_invalid", "请先读取当前成员和商城分类", 409)
@@ -347,10 +356,12 @@ async def find_reference_products(context, category_codes=None):
             or any(code not in available for code in category_codes)
         ):
             raise HealthVisionError("catalog_category_invalid", "只能查询本轮商城实际有货的分类", 422)
+    food_restrictions = await resolve_reference_food_restrictions(current["members"])
     catalog = await current_catalog(category_codes=category_codes)
-    product_catalog = {"items": group_catalog_products(catalog["items"])}
+    eligible = eligible_reference_skus(catalog["items"], food_restrictions)
+    product_catalog = {"items": group_catalog_products(eligible)}
     items = [
-        reference_product(s, description_limit=320) for s in catalog["items"] if s.get("sale_status") == "available"
+        reference_product(s, description_limit=320) for s in eligible if s.get("sale_status") == "available"
     ]
     for item in items:
         item.pop("image_url", None)
@@ -415,7 +426,10 @@ async def search_reference_recipes(context, query, *, market_only=False):
         selection = current["selection"]
         history = await reference_history(session, selection, run_id=run.id)
         variety = variety_context(history, selection, current["members"])
-        variety["restrictions"] = reference_member_restrictions(current["members"])
+        food_restrictions = await resolve_reference_food_restrictions(current["members"])
+        variety["restrictions"] = reference_member_restrictions(current["members"], food_restrictions)
+        if food_restrictions:
+            variety["food_restrictions"] = food_restrictions
         use_catalog = binding.initial_planner_selection.get("use_catalog", False)
         if use_catalog:
             from yuxi.services.health_memory_context_service import memory_restrictions_for_plan
@@ -440,7 +454,10 @@ async def search_reference_recipes(context, query, *, market_only=False):
             menus = await current_reference_menus(session, selection)
             catalog_options = {}
             if use_catalog or market_only:
-                catalog_options = {"use_catalog": use_catalog, "products": (await current_catalog())["items"]}
+                catalog_options = {
+                    "use_catalog": use_catalog,
+                    "products": eligible_reference_skus((await current_catalog())["items"], food_restrictions),
+                }
             result = await reference_menu_search(
                 session,
                 fresh,
@@ -460,6 +477,7 @@ async def search_reference_recipes(context, query, *, market_only=False):
                 **({"market_only": True} if market_only else {}),
                 **result,
             }
+        products = eligible_reference_skus(products, food_restrictions)
         excluded_file_ids = set()
         options = {"variety": variety} if variety else {}
         ranked = (
@@ -586,6 +604,11 @@ async def read_reference_recipe(context, file_id, chunk_id):
         hits = await tool_payloads(session, run, "search_reference_recipes")
         chunk_id = resolve_reference_search_chunk(hits, file_id, chunk_id)
         document = await recipe_document(session, file_id, chunk_id)
+        food_restrictions = await resolve_reference_food_restrictions(current["members"])
+        if food_restrictions:
+            require_reference_recipe_evidence(
+                document["content"], parse_reference_recipe(document["content"]), food_restrictions
+            )
         if document.get("recipe_id"):
             if not any(
                 all(item.get(k) == document[k] for k in ("file_id", "chunk_id", "file_hash", "chunks_hash"))
@@ -595,9 +618,8 @@ async def read_reference_recipe(context, file_id, chunk_id):
                 raise HealthVisionError("source_invalidated", "数据库菜谱已更新，请重新生成餐单", 410)
             from yuxi.services.health_memory_context_service import memory_restrictions_for_plan
 
-            restrictions = reference_member_restrictions(current["members"]) + await memory_restrictions_for_plan(
-                session, run, binding, current
-            )
+            memory_restrictions = await memory_restrictions_for_plan(session, run, binding, current)
+            restrictions = reference_member_restrictions(current["members"], food_restrictions) + memory_restrictions
             if reference_restriction_conflict(document["content"], restrictions):
                 raise HealthVisionError("reference_restriction_conflict", "菜谱含用户明确限制的食材", 422)
         policy_version = binding.initial_planner_selection.get("meal_policy_version")
@@ -605,7 +627,9 @@ async def read_reference_recipe(context, file_id, chunk_id):
         if not modern and not await tool_payloads(session, run, "find_reference_products"):
             raise HealthVisionError("reference_product_required", "请先读取本轮商城分类", 409)
         full_catalog = await current_catalog()
-        products = {str(sku["sku_id"]): sku for sku in full_catalog["items"]}
+        products = {
+            str(sku["sku_id"]): sku for sku in eligible_reference_skus(full_catalog["items"], food_restrictions)
+        }
         recipe_products = list(products.values())
         if document.get("recipe_id"):
             recipe_products = skus_for_stocked_products(recipe_products)
@@ -699,11 +723,13 @@ def same_reference_document(fresh, receipt):
     return all(key in receipt and receipt[key] == value for key, value in fresh.items())
 
 
-def checked_reference_meals(draft, documents, members, *, require_translation=True, require_servings=False):
+def checked_reference_meals(
+    draft, documents, members, *, require_translation=True, require_servings=False, food_restrictions=()
+):
     """核对原文和限制；新发布须有译文，历史浏览可单独隐藏缺译内容。"""
     result = []
     translation_errors = []
-    restrictions = reference_member_restrictions(members)
+    restrictions = reference_member_restrictions(members, food_restrictions)
     member_names = {str(member["id"]): member["name"] for member in members if member.get("id")}
     for meal in draft.meals:
         dishes = []
@@ -730,6 +756,7 @@ def checked_reference_meals(draft, documents, members, *, require_translation=Tr
                 raise HealthVisionError("reference_quote_invalid", "菜谱食材或步骤与完整原文不一致", 422)
             if reference_restriction_conflict(doc["content"], restrictions):
                 raise HealthVisionError("reference_restriction_conflict", "所选菜谱含已明确填写的过敏或忌口食材", 422)
+            require_reference_recipe_evidence(doc["content"], parsed, food_restrictions)
             if require_translation:
                 try:
                     checked_chinese_display(
@@ -868,7 +895,9 @@ async def reference_plan_display(session, plan, *, history_view=False):
     from yuxi.services.reference_recipe_presentation import attach_recipe_products
 
     if result.get("product_matches"):
-        result["product_matches"] = await current_reference_products(result["product_matches"])
+        result["product_matches"] = await current_reference_products(
+            result["product_matches"], result.get("food_restrictions", [])
+        )
         display_products = result["product_matches"]
     else:
         current = await current_reference_items(result.get("purchase_items", []))
@@ -885,10 +914,11 @@ async def reference_plan_display(session, plan, *, history_view=False):
     return result
 
 
-async def current_reference_products(items):
+async def current_reference_products(items, food_restrictions=()):
     """回读当前商品全部规格；下架或缺货只标记状态，不让历史餐单失效。"""
     catalog = await current_catalog()
-    current = {str(item["product_id"]): item for item in group_catalog_products(catalog["items"])}
+    eligible = eligible_reference_skus(catalog["items"], food_restrictions)
+    current = {str(item["product_id"]): item for item in group_catalog_products(eligible)}
     result = []
     for saved in items:
         product = current.get(str(saved["product_id"]))
@@ -1035,10 +1065,12 @@ async def save_reference_plan(context, draft):
             if not same_reference_document(fresh, receipt):
                 raise HealthVisionError("source_invalidated", "菜谱正文已变化，请重新读取", 410)
             documents[(fresh["file_id"], fresh["chunk_id"])] = fresh
+        food_restrictions = await resolve_reference_food_restrictions(current["members"])
         meals = checked_reference_meals(
             draft,
             documents,
             current["members"],
+            food_restrictions=food_restrictions,
             require_servings=binding.initial_planner_selection.get("use_catalog", False),
         )
         for meal in draft.meals:
@@ -1053,6 +1085,9 @@ async def save_reference_plan(context, draft):
         contexts = await tool_payloads(session, run, "get_reference_plan_context")
         if not contexts:
             raise HealthVisionError("reference_receipt_invalid", "请先读取当前就餐成员的配餐上下文", 409)
+        previous_codes = contexts[-1].get("restriction_verification", {}).get("food_codes_hash")
+        if previous_codes != (input_fingerprint(food_restrictions) if food_restrictions else None):
+            raise HealthVisionError("source_invalidated", "食材限制编码已变化，请重新读取配餐资料", 410)
         product_reads = await tool_payloads(session, run, "find_reference_products")
         if not modern and not product_reads:
             raise HealthVisionError("reference_product_required", "请先按商城分类取得可售食材，再生成参考餐单", 409)
@@ -1087,16 +1122,21 @@ async def save_reference_plan(context, draft):
                 for dish in meal.dishes
             ):
                 raise HealthVisionError("catalog_changed", "商城目录已更新，请重新打开所选菜谱核对食材", 409)
+        eligible = eligible_reference_skus(catalog["items"], food_restrictions)
         gaps = checked_reference_gaps(
             draft.purchase_gaps,
-            catalog["items"] if modern else list(seen.values()),
+            eligible if modern else list(seen.values()),
             require_stock=binding.initial_planner_selection.get("use_catalog", False),
         )
-        by_sku = {str(s["sku_id"]): s for s in catalog["items"]}
-        by_product = {str(p["product_id"]): p for p in group_catalog_products(catalog["items"])}
+        if food_restrictions:
+            for gap in gaps:
+                if gap["reason"] in {"no_match", "needs_confirmation"}:
+                    gap["detail"] = UNVERIFIED_REFERENCE_SKU_DETAIL
+        by_sku = {str(s["sku_id"]): s for s in eligible}
+        by_product = {str(p["product_id"]): p for p in group_catalog_products(eligible)}
         items = []
         product_matches = []
-        restrictions = reference_member_restrictions(current["members"]) + memory_restrictions
+        restrictions = reference_member_restrictions(current["members"], food_restrictions) + memory_restrictions
         reference_restriction_conflict("", restrictions)
         for requested in draft.product_matches:
             product = by_product.get(requested.product_id)
@@ -1199,6 +1239,7 @@ async def save_reference_plan(context, draft):
             "professional_status": "not_reviewed",
             "nutrition_status": "not_calculated",
             "members": current["members"],
+            **({"food_restrictions": food_restrictions} if food_restrictions else {}),
             "meals": meals,
             "product_matches": product_matches,
             "purchase_items": items,
@@ -1358,7 +1399,12 @@ async def reference_result_in_session(session, run, binding, preview_id, *, hist
     for meal in row.snapshot["meals"]:
         for dish in meal["dishes"]:
             if dish.get("recipe_id") and run.status == "completed":
-                documents.append({"content": "\n".join([dish["name"], *dish["ingredients"], *dish["steps"]])})
+                if row.snapshot.get("food_restrictions"):
+                    # 冻结菜谱仍以可通过同一解析器的正文参与编码复核。
+                    content = catalog_recipe_text(dish["name"], dish["ingredients"], dish["steps"]) or ""
+                else:
+                    content = "\n".join([dish["name"], *dish["ingredients"], *dish["steps"]])
+                documents.append({"content": content})
                 continue
             try:
                 fresh = await recipe_document(session, dish["file_id"], dish["chunk_id"])
@@ -1375,9 +1421,16 @@ async def reference_result_in_session(session, run, binding, preview_id, *, hist
         return {"preview_id": row.id, **row.snapshot}
     from yuxi.services.health_memory_context_service import memory_restrictions_for_plan
 
-    restrictions = reference_member_restrictions(current["members"]) + await memory_restrictions_for_plan(
-        session, run, binding, current
-    )
+    food_restrictions = await resolve_reference_food_restrictions(current["members"])
+    if row.snapshot.get("food_restrictions", []) != food_restrictions:
+        raise ReferencePlanSourceChanged("参考餐单的食材限制编码已变化", current["selection"])
+    memory_restrictions = await memory_restrictions_for_plan(session, run, binding, current)
+    restrictions = reference_member_restrictions(current["members"], food_restrictions) + memory_restrictions
+    if food_restrictions:
+        for doc in documents:
+            require_reference_recipe_evidence(doc["content"], parse_reference_recipe(doc["content"]), food_restrictions)
+        if row.snapshot.get("product_matches"):
+            await current_reference_products(row.snapshot["product_matches"], food_restrictions)
     product_materials = [reference_product_composition(product) for product in row.snapshot.get("product_matches", [])]
     for material in [
         *(doc["content"] for doc in documents),
@@ -1392,17 +1445,43 @@ async def reference_result_in_session(session, run, binding, preview_id, *, hist
     return {"preview_id": row.id, **row.snapshot}
 
 
-def reference_member_restrictions(members):
+def reference_member_restrictions(members, food_restrictions=()):
     """收集当前授权档案的硬限制，医嘱原文也不能作为可忽略偏好。"""
-    return [
-        str(value).strip()
-        for member in members
-        for value in [
-            *(v for key in ("allergens", "avoidances", "intolerances") for v in (member.get(key) or [])),
-            member.get("doctor_instructions") or "",
-        ]
-        if str(value).strip()
-    ]
+    resolved = {(rule["member_id"], rule["field"], rule["raw"]) for rule in food_restrictions}
+    restrictions = []
+    for member in members:
+        for field in ("allergens", "avoidances", "intolerances", "doctor_instructions"):
+            values = member.get(field) or ()
+            if isinstance(values, str):
+                values = (values,)
+            for value in values:
+                term = str(value).strip()
+                if term and (member.get("id"), field, term) not in resolved:
+                    restrictions.append(term)
+    return restrictions
+
+
+def eligible_reference_skus(items, food_restrictions):
+    """商城候选、实际规格和重新读取都使用同一份编码条件。"""
+    return [sku for sku in items if not coded_sku_issue(sku, food_restrictions)] if food_restrictions else items
+
+
+def require_reference_recipe_evidence(content, parsed, food_restrictions):
+    """界面和保存链路区分命中限制与菜谱原料身份待核对。"""
+    issue = coded_recipe_issue(content, parsed, food_restrictions)
+    if issue == "conflict":
+        raise HealthVisionError("reference_restriction_conflict", "菜谱含明确排除的食材", 422)
+    if issue == "unverified":
+        raise HealthVisionError("reference_restriction_unverified", "菜谱包含成分或身份尚待核对的原料", 422)
+
+
+def require_reference_sku_evidence(sku, food_restrictions):
+    """实际选中的 SKU 必须有足够证据，不能用同商品其他规格的资料替代。"""
+    issue = coded_sku_issue(sku, food_restrictions)
+    if issue == "conflict":
+        raise HealthVisionError("reference_restriction_conflict", "所选规格含明确排除的食材", 422)
+    if issue == "unverified":
+        raise HealthVisionError("reference_restriction_unverified", "所选规格的成分资料仍待核对", 422)
 
 
 def unverified_reference_restrictions(restrictions):
@@ -1744,13 +1823,14 @@ async def reference_plan_for_purchase(session, uid, preview_id, daily_plan):
 
     from yuxi.services.meal_purchase_source import recipe_metadata
 
-    restrictions = reference_member_restrictions(plan["members"])
+    food_restrictions = plan.get("food_restrictions", [])
+    restrictions = reference_member_restrictions(plan["members"], food_restrictions)
     for meal in plan["meals"]:
         if daily_plan and meal["meal_type"] not in daily_plan["meal_types"]:
             continue
         for dish in meal["dishes"]:
             if dish.get("recipe_id"):
-                await recipe_metadata(session, dish, restrictions)
+                await recipe_metadata(session, dish, restrictions, food_restrictions)
     return run, plan
 
 
@@ -1877,6 +1957,7 @@ async def reference_purchase_items(plan, meal_types, pending_items, skipped_ingr
     from yuxi.services.reference_recipe_matching import ingredient_food, product_food
 
     skipped_ingredients = skipped_ingredients or []
+    food_restrictions = plan.get("food_restrictions", [])
     all_meals = {meal["meal_type"] for meal in plan["meals"]}
     items = (
         plan["purchase_items"] if set(meal_types) == all_meals else select_reference_purchase_items(plan, meal_types)
@@ -1900,9 +1981,10 @@ async def reference_purchase_items(plan, meal_types, pending_items, skipped_ingr
             raise HealthVisionError("reference_purchase_choice_invalid", "请从本餐商品中选择需要购买的规格", 422)
         catalog = await current_catalog()
         current = {str(sku["sku_id"]): sku for sku in catalog["items"]}
-        current_products = {str(item["product_id"]): item for item in group_catalog_products(catalog["items"])}
+        eligible = eligible_reference_skus(catalog["items"], food_restrictions)
+        current_products = {str(item["product_id"]): item for item in group_catalog_products(eligible)}
         products = {str(product["product_id"]): product for product in selected_products}
-        restrictions = reference_member_restrictions(plan["members"])
+        restrictions = reference_member_restrictions(plan["members"], food_restrictions)
         result = []
         for choice in pending_items:
             product_id = str(choice.get("product_id") or "")
@@ -1921,6 +2003,7 @@ async def reference_purchase_items(plan, meal_types, pending_items, skipped_ingr
                 or int(sku.get("available_quantity", 0)) < quantity
             ):
                 raise HealthVisionError("reference_product_changed", "所选规格、价格或库存已变化，请重新核对", 410)
+            require_reference_sku_evidence(sku, food_restrictions)
             if not same_reference_product_information(product, current_products[product_id]):
                 raise HealthVisionError("reference_product_changed", "商品资料已变化，请重新安排后购买", 410)
             if reference_restriction_conflict(reference_product_composition(sku), restrictions):
@@ -1946,7 +2029,7 @@ async def reference_purchase_items(plan, meal_types, pending_items, skipped_ingr
 
     catalog = await current_catalog()
     current = {str(sku["sku_id"]): sku for sku in catalog["items"]}
-    restrictions = reference_member_restrictions(plan["members"])
+    restrictions = reference_member_restrictions(plan["members"], food_restrictions)
     for item in items:
         sku = current.get(str(item["sku_id"]))
         if (
@@ -1986,6 +2069,7 @@ async def reference_purchase_items(plan, meal_types, pending_items, skipped_ingr
             raise HealthVisionError("reference_product_changed", "待选商品或库存已变化，请重新核对本餐", 410)
         if reference_restriction_conflict(reference_product_composition(sku), restrictions):
             raise HealthVisionError("reference_restriction_conflict", "所选商品含已明确填写的过敏或忌口成分", 422)
+        require_reference_sku_evidence(sku, food_restrictions)
         if sku_id in additions:
             if additions[sku_id]["quantity"] != quantity:
                 raise HealthVisionError("reference_purchase_choice_invalid", "同一规格的包装数量须一致", 422)

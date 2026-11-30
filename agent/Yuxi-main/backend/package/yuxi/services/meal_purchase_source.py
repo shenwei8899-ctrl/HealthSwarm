@@ -1,4 +1,4 @@
-"""采购读取已发布快照和数据库版本；展示装配与原文件下载不参与采购。"""
+"""采购核对已发布快照和数据库版本，编码限制另核验完整菜谱。"""
 
 import copy
 import json
@@ -89,22 +89,22 @@ async def purchase_origin(session, uid, family_id, origin, cache):
         members = meal.get("members", source.get("members", []))
         dish = next((d for d in meal.get("dishes", []) if dish_key(d) == origin["dish_key"]), None)
         if dish:
-            await recipe_metadata(session, dish, source.get("purchase_restrictions", []))
+            await recipe_metadata(session, dish, source["purchase_restrictions"], source.get("food_restrictions", []))
     elif ref["kind"] == "replacement":
-        from yuxi.services.daily_dish_swap_service import meal_context
+        from yuxi.services.daily_dish_swap_service import replacement_context
 
         _, _, members, _ = await purchase_origin(session, uid, family_id, origin["anchor"], cache)
+        context, food_restrictions = await replacement_context(session, family_id, origin, members)
         saved = origin["snapshot"]
-        context = await meal_context(
-            session, origin["actor_uid"], family_id, origin["date"], origin["meal_type"], members
-        )
-        if {"memory": {}, **context["sources"]} != {"memory": {}, **saved["context_sources"]}:
-            raise HealthVisionError("dish_members_changed", "就餐成员资料已变化，请重新核对餐单", 409)
         dish = saved["dish"]
-        await recipe_metadata(session, dish)
+        restrictions = saved["restrictions"]
+        await recipe_metadata(session, dish, restrictions, food_restrictions)
         members = context["members"]
         meal = {"meal_type": origin["meal_type"], "dishes": [dish], "members": members}
-        source = {**saved, "meals": [meal], "members": members, "source_owner": origin["actor_uid"]}
+        source = {
+            **saved, "meals": [meal], "members": members,
+            "source_owner": origin["actor_uid"], "purchase_restrictions": restrictions,
+        }
     else:
         raise HealthVisionError("dish_source_invalid", "菜谱来源无法读取", 409)
     if dish is None:
@@ -165,25 +165,37 @@ async def published_reference(session, family_id, day, saved):
         valid = False
     if not valid:
         raise HealthVisionError("reference_receipt_invalid", "该参考结果未被当前运行最终采用", 409)
-    from yuxi.services.reference_meal_plan_service import bound_reference_context, reference_member_restrictions
     from yuxi.services.health_memory_context_service import memory_restrictions_for_plan
+    from yuxi.services.reference_food_restrictions import resolve_reference_food_restrictions
+    from yuxi.services.reference_meal_plan_service import (
+        ReferencePlanSourceChanged,
+        bound_reference_context,
+        reference_member_restrictions,
+    )
 
     current = await bound_reference_context(session, run.uid, binding)
-    restrictions = reference_member_restrictions(current["members"]) + await memory_restrictions_for_plan(
-        session, run, binding, current
-    )
+    food_restrictions = await resolve_reference_food_restrictions(current["members"])
+    if food_restrictions != saved.snapshot.get("food_restrictions", []):
+        raise ReferencePlanSourceChanged("参考餐单的食材限制编码已变化", current["selection"])
+    restrictions = reference_member_restrictions(current["members"], food_restrictions)
+    restrictions += await memory_restrictions_for_plan(session, run, binding, current)
     return {**saved.snapshot, "source_owner": saved.actor_uid, "purchase_restrictions": restrictions}
 
 
-async def recipe_metadata(session, dish, restrictions=()):
+async def recipe_metadata(session, dish, restrictions=(), food_restrictions=()):
     """核对所选菜谱的当前来源与限制。"""
-    from yuxi.services.reference_catalog_recipe import CATALOG_PREFIX, read_catalog_document
-    from yuxi.services.reference_meal_plan_service import reference_restriction_conflict
+    from yuxi.services.reference_catalog_recipe import CATALOG_PREFIX
+    from yuxi.services.reference_meal_plan_service import (
+        recipe_document,
+        reference_restriction_conflict,
+        require_reference_recipe_evidence,
+    )
+    from yuxi.services.reference_recipe_matching import parse_reference_recipe
 
     expected = dish.get("source", {})
-    if dish["file_id"].startswith(CATALOG_PREFIX):
+    if food_restrictions or dish["file_id"].startswith(CATALOG_PREFIX):
         try:
-            document = await read_catalog_document(session, dish["file_id"], dish["chunk_id"])
+            document = await recipe_document(session, dish["file_id"], dish["chunk_id"])
         except HealthVisionError as error:
             if error.code != "reference_source_unavailable":
                 raise
@@ -211,3 +223,5 @@ async def recipe_metadata(session, dish, restrictions=()):
         content = "\n".join(c.content for c in chunks)
     if reference_restriction_conflict(content, restrictions):
         raise HealthVisionError("reference_restriction_conflict", "所选菜谱含当前明确限制的食材", 422)
+    if food_restrictions:
+        require_reference_recipe_evidence(content, parse_reference_recipe(content), food_restrictions)

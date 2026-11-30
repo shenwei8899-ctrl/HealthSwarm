@@ -173,3 +173,27 @@ async def test_shared_product_is_scoped_per_dish_then_mass_is_merged(monkeypatch
     items, _, gaps = await service.purchase_items(None, "self", "family", dishes, catalog)
     assert [(i["sku_id"], i["quantity"]) for i in items] == [("rice-250", 3), ("salt-500", 2)]
     assert len(gaps) == 2
+def test_dish_purchase_rechecks_resolved_ingredient_codes_and_memory():
+    from yuxi.services.meal_dish_service import validate_purchase_restrictions
+
+    members = [{"id": "member", "avoidances": ["花生"]}]
+    resolved = [(None, None, members, {
+        "food_restrictions": [{
+            "member_id": "member", "field": "avoidances", "raw": "花生",
+            "code": "ING-PEANUT", "aliases": ["花生"],
+        }],
+        "purchase_restrictions": ["牛肉"],
+    })]
+    sku = {
+        "product_name": "大米", "data_completeness": "complete",
+        "allergen_information_status": "recorded_unreviewed",
+        "ingredients": [{"ingredient_code": "ING-RICE", "review_status": "approved", "role": "primary"}],
+        "allergen_codes": [],
+    }
+    validate_purchase_restrictions(resolved, [sku])
+    with pytest.raises(HealthVisionError, match="reference_restriction_conflict"):
+        validate_purchase_restrictions(resolved, [{**sku, "allergen_codes": ["ING-PEANUT"]}])
+    with pytest.raises(HealthVisionError, match="reference_restriction_conflict"):
+        validate_purchase_restrictions(resolved, [{**sku, "product_name": "牛肉"}])
+    with pytest.raises(HealthVisionError, match="reference_restriction_unverified"):
+        validate_purchase_restrictions(resolved, [{**sku, "ingredients": []}])
