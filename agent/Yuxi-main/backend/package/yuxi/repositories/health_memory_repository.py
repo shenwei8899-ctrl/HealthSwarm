@@ -116,9 +116,12 @@ class HealthMemoryRepository:
 
     async def record_uses(self, run, references):
         """读取及历史传播的依赖在外呼前提交，重放不重复插入。"""
-        for fact_id, version in set(references):
+        references = sorted(set(references))
+        if references:
             await self.session.execute(
-                insert(HealthMemoryUse).values(run_id=run.id, fact_id=fact_id, version=version).on_conflict_do_nothing()
+                insert(HealthMemoryUse)
+                .values([{"run_id": run.id, "fact_id": fact_id, "version": version} for fact_id, version in references])
+                .on_conflict_do_nothing()
             )
 
     async def supersede_run_use(self, run, fact):

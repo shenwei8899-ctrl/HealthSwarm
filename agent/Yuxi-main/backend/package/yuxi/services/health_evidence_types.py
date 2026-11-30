@@ -53,6 +53,37 @@ class ConsultationAnswer(HealthDTO):
         return self
 
 
+class ConsultationAnswerSegment(HealthDTO):
+    """完整可读的一段正文与该段实际采用的本轮引用。"""
+
+    text: str = Field(min_length=1, max_length=32000)
+    citations: list[ConsultationCitationRef] = Field(max_length=64)
+
+    @model_validator(mode="after")
+    def validate_text(self):
+        """段落沿用最终正文约束，禁止引用标识混入可见文字。"""
+        ConsultationAnswer(answer=self.text, citations=self.citations)
+        self.text.encode("utf-8")
+        return self
+
+
+class ConsultationSegmentedAnswer(HealthDTO):
+    """普通咨询内部流协议，完成后仍存为普通正文与引用并集。"""
+
+    segments: list[ConsultationAnswerSegment] = Field(min_length=1, max_length=64)
+
+    def final_answer(self) -> ConsultationAnswer:
+        """按流中相同分隔符拼接正文，保留引用首次采用顺序。"""
+        refs = {}
+        for segment in self.segments:
+            for ref in segment.citations:
+                refs.setdefault((ref.kind, ref.id), ref)
+        answer = "\n\n".join(segment.text for segment in self.segments)
+        if len(answer) > 32000:
+            raise ValueError("分段正文超过公开长度上限")
+        return ConsultationAnswer(answer=answer, citations=list(refs.values()))
+
+
 class NutritionCitation(HealthDTO):
     """只投影最终答复实际采用的审核科普片段及来源。"""
 

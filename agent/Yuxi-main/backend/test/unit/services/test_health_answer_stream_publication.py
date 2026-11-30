@@ -29,12 +29,13 @@ def source_functions(path, names, scope=None):
     return namespace
 
 
-def dependency_modules(profile, evidence, repository=None):
+def dependency_modules(profile, evidence, repository=None, memory=None):
     """仅替换待测函数显式导入的外部权限和来源依赖。"""
     modules = {}
     for name, attribute, value in [
         ("yuxi.services.health_family_profile_service", "validate_profile_publication", profile),
         ("yuxi.services.health_evidence_service", "validate_evidence_publication", evidence),
+        ("yuxi.services.health_memory_context_service", "validate_memory_publication", memory or AsyncMock()),
         ("yuxi.repositories.health_consultation_repository", "HealthConsultationRepository", repository),
     ]:
         module = ModuleType(name)
@@ -135,6 +136,32 @@ class HealthAnswerStreamPublicationTests(unittest.IsolatedAsyncioTestCase):
             await self.scope["validate_health_stream_publication"](self.run, value)
         evidence.assert_awaited_once_with(self.db, self.run, "已校验正文。", refs=refs)
         self.assertNotIn(refs[0]["id"], json.dumps(self.project(value)))
+
+    async def test_memory_revocation_blocks_realtime_and_replay_publication(self):
+        """已校验前缀仍须在两个公开入口重新核对长期记忆。"""
+        from yuxi.services.health_vision_types import HealthVisionError
+
+        realtime = source_functions(
+            SERVICES / "chat_service.py",
+            ["validate_health_stream_prefix"],
+            {"pg_manager": self.scope["pg_manager"], "EDUCATION_HEALTH_AGENTS": {"health-consultation"}},
+        )["validate_health_stream_prefix"]
+
+        def repo(db):
+            """仅替代当前运行读取，验证公开入口调用撤回校验。"""
+            return SimpleNamespace(require_attempt=AsyncMock(return_value=self.run))
+
+        for replay in (False, True):
+            profile, evidence = AsyncMock(), AsyncMock()
+            memory = AsyncMock(side_effect=HealthVisionError("memory_changed", "合成撤回", 409))
+            with patch.dict("sys.modules", dependency_modules(profile, evidence, repo, memory)):
+                with self.assertRaisesRegex(HealthVisionError, "memory_changed"):
+                    if replay:
+                        await self.scope["validate_health_stream_publication"](self.run, envelope())
+                    else:
+                        await realtime(object(), "首段正文", refs=[])
+            memory.assert_awaited_once_with(self.db, self.run)
+            evidence.assert_not_awaited()
 
     def stream(self, values):
         events = [

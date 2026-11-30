@@ -183,7 +183,7 @@ async def memory_context_for_run(context, *, planner=False):
 
     async with pg_manager.get_async_session_context() as session:
         run, binding = await memory_run(session, context)
-        await validate_memory_publication(session, run)
+        validated_profiles = await validate_memory_publication(session, run)
         family, directory = await memory_directory(session, context.uid, binding.member_id)
         selected = set(directory)
         profile = None
@@ -197,13 +197,15 @@ async def memory_context_for_run(context, *, planner=False):
             profile = []
             for hid, target in directory.items():
                 try:
-                    await HealthVisionRepository(session).authorize(hid, context.uid, "ai_use")
-                    payload = await profiles.read(context.uid, hid, family_assistant=True)
+                    if hid in validated_profiles:
+                        payload = validated_profiles[hid]
+                    else:
+                        await HealthVisionRepository(session).authorize(hid, context.uid, "ai_use")
+                        payload = await profiles.read(context.uid, hid, family_assistant=True)
                 except HealthVisionError as error:
                     if error.status not in (403, 404):
                         raise
                     continue
-                await profiles.record_use(run, payload)
                 profile.append({"member_id": hid, "subject": target["name"], **payload})
             if not directory:
                 try:
@@ -212,8 +214,8 @@ async def memory_context_for_run(context, *, planner=False):
                     if error.status not in (403, 404):
                         raise
                 else:
-                    await profiles.record_use(run, payload)
                     profile.append({"member_id": binding.member_id, **payload})
+            await profiles.record_uses(run, profile)
         repo = HealthMemoryRepository(session)
         rows = await repo.list_account(context.uid, member_ids=selected, limit=300, recallable_only=True)
         if len(rows) > 300:
@@ -240,28 +242,38 @@ async def memory_context_for_run(context, *, planner=False):
 
 
 async def validate_memory_publication(session, run, *, binding=None, history_view=False):
-    """发布事务持有事实锁，拒绝已撤回、改版或离开家庭后的旧输出。"""
+    """持有事实锁并返回本事务已核对档案，调用者不跨外呼复用。"""
     from yuxi.storage.postgres.models_health import HealthFamilyProfileUse
 
     profile_uses = (
         await session.scalars(select(HealthFamilyProfileUse).where(HealthFamilyProfileUse.run_id == run.id))
     ).all()
-    for use in profile_uses:
-        link = await session.scalar(
-            select(HealthFamilyProfileLink).where(HealthFamilyProfileLink.source_member_id == use.source_member_id)
+    links = {}
+    if profile_uses:
+        rows = await session.scalars(
+            select(HealthFamilyProfileLink).where(
+                HealthFamilyProfileLink.source_member_id.in_({use.source_member_id for use in profile_uses})
+            )
         )
+        links = {link.source_member_id: link for link in rows}
+    validated_profiles = {}
+    for use in profile_uses:
+        link = links.get(use.source_member_id)
         if link is None:
             raise HealthVisionError("profile_source_changed", "档案来源已变化", 410)
-        await HealthVisionRepository(session).authorize(link.member_id, run.uid, "ai_use", lock=True)
-        current = await HealthFamilyProfileRepository(session).read(
-            run.uid, link.member_id, family_assistant=True, audit=not history_view
-        )
+        current = validated_profiles.get(link.member_id)
+        if current is None:
+            await HealthVisionRepository(session).authorize(link.member_id, run.uid, "ai_use", lock=True)
+            current = await HealthFamilyProfileRepository(session).read(
+                run.uid, link.member_id, family_assistant=True, audit=not history_view
+            )
         if current.get("source_hash") != use.payload_hash:
             if history_view and current.get("status") == "ready":
                 continue
             raise HealthVisionError("profile_source_changed", "档案来源已变化", 410)
+        validated_profiles[link.member_id] = current
     if not await session.scalar(select(HealthMemoryUse.fact_id).where(HealthMemoryUse.run_id == run.id).limit(1)):
-        return
+        return validated_profiles
     binding = binding or await HealthConsultationRepository(session).authorize(
         run.uid, run.conversation_thread_id, lock=True, history_view=history_view
     )
@@ -279,7 +291,7 @@ async def validate_memory_publication(session, run, *, binding=None, history_vie
         )
     ).all()
     if not rows:
-        return
+        return validated_profiles
     for fact, version in rows:
         if (
             fact.actor_uid != run.uid
@@ -288,6 +300,7 @@ async def validate_memory_publication(session, run, *, binding=None, history_vie
             or not recallable(fact, family, directory)
         ):
             raise HealthVisionError("memory_changed", "本轮使用的记忆已变化，请重新提问", 409)
+    return validated_profiles
 
 
 async def memory_restrictions_for_plan(session, run, binding, current):
@@ -335,8 +348,10 @@ async def memory_directory(session, uid, anchor):
         if link is not None and link.family_id != family.id:
             return None, {}
     result = {}
-    for member in await repo.members(family.id):
-        hid = await repo.linked_health_member(family.id, member.id)
+    members = await repo.members(family.id)
+    links = await repo.linked_health_members(family.id, [member.id for member in members if member.is_active])
+    for member in members:
+        hid = links.get(member.id)
         if not member.is_active or hid is None:
             continue
         result[hid] = {

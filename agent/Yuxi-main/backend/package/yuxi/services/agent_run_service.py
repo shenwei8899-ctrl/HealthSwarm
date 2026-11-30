@@ -1057,28 +1057,45 @@ async def validate_health_stream_publication(run, envelope: dict) -> None:
     """实时读取和断线重放均重验前缀来源，撤回资料后不重放旧正文。"""
     from yuxi.services.health_evidence_service import validate_evidence_publication
     from yuxi.services.health_family_profile_service import validate_profile_publication
+    from yuxi.services.health_memory_context_service import validate_memory_publication
 
     chunk = envelope["payload"]["chunk"]
     prefix = chunk["validated_prefix"]
     refs = chunk.get("citation_refs")
-    async with pg_manager.get_async_session_context() as session:
-        await validate_profile_publication(session, run)
-        if refs is None:
-            await validate_evidence_publication(session, run, prefix)
-        else:
-            await validate_evidence_publication(session, run, prefix, refs=refs)
+    from anyio import CancelScope, fail_after
+
+    # ASGI断连取消可重复触发；短事务结束后才响应取消，避免遗留锁和连接。
+    with CancelScope(shield=True):
+        async with pg_manager.get_async_session_context() as session:
+            with fail_after(5):
+                await validate_profile_publication(session, run)
+                await validate_memory_publication(session, run)
+                if refs is None:
+                    await validate_evidence_publication(session, run, prefix)
+                else:
+                    await validate_evidence_publication(session, run, prefix, refs=refs)
 
 
 async def _load_stream_run_for_user(run_id: str, current_uid: str):
     """读取当前用户可见的 Run，供 SSE 建连鉴权。"""
-    async with pg_manager.get_async_session_context() as db:
-        return await AgentRunRepository(db).get_run_for_user(run_id, str(current_uid))
+    from anyio import CancelScope, fail_after
+
+    # ASGI断连取消可重复触发；短事务结束后才响应取消，避免遗留锁和连接。
+    with CancelScope(shield=True):
+        async with pg_manager.get_async_session_context() as db:
+            with fail_after(5):
+                return await AgentRunRepository(db).get_run_for_user(run_id, str(current_uid))
 
 
 async def _load_stream_run(run_id: str):
     """按 ID 读取 Run 的权威状态，供已鉴权 SSE 低频终态补偿。"""
-    async with pg_manager.get_async_session_context() as db:
-        return await AgentRunRepository(db).get_run(run_id)
+    from anyio import CancelScope, fail_after
+
+    # ASGI断连取消可重复触发；短事务结束后才响应取消，避免遗留锁和连接。
+    with CancelScope(shield=True):
+        async with pg_manager.get_async_session_context() as db:
+            with fail_after(5):
+                return await AgentRunRepository(db).get_run(run_id)
 
 
 def _next_run_sse_poll_interval(current_interval: float, idle_seconds: float) -> float:

@@ -73,12 +73,14 @@ async def validate_health_stream_prefix(context, content: str, *, refs=None) -> 
     from yuxi.repositories.health_consultation_repository import HealthConsultationRepository
     from yuxi.services.health_evidence_service import validate_evidence_publication
     from yuxi.services.health_family_profile_service import validate_profile_publication
+    from yuxi.services.health_memory_context_service import validate_memory_publication
 
     async with pg_manager.get_async_session_context() as session:
         run = await HealthConsultationRepository(session).require_attempt(context, lock=True)
         if run.agent_slug not in EDUCATION_HEALTH_AGENTS:
             raise ValueError("只有科普答复可以公开校验后的消息预览")
         await validate_profile_publication(session, run)
+        await validate_memory_publication(session, run)
         if refs is None:
             await validate_evidence_publication(session, run, content)
         else:
