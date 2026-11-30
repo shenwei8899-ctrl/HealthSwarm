@@ -1057,12 +1057,14 @@ async def validate_health_stream_publication(run, envelope: dict) -> None:
     """实时读取和断线重放均重验前缀来源，撤回资料后不重放旧正文。"""
     from yuxi.services.health_evidence_service import validate_evidence_publication
     from yuxi.services.health_family_profile_service import validate_profile_publication
+    from yuxi.services.health_memory_context_service import validate_memory_publication
 
     chunk = envelope["payload"]["chunk"]
     prefix = chunk["validated_prefix"]
     refs = chunk.get("citation_refs")
     async with pg_manager.get_async_session_context() as session:
         await validate_profile_publication(session, run)
+        await validate_memory_publication(session, run)
         if refs is None:
             await validate_evidence_publication(session, run, prefix)
         else:

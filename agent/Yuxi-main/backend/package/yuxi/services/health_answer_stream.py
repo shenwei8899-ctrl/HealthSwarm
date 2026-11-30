@@ -3,6 +3,7 @@
 import json
 
 from yuxi.services.health_vision_types import HealthVisionError
+from yuxi.services.health_evidence_types import ConsultationAnswer
 
 MAX_PREFIX_CHARS = 32000
 
@@ -60,7 +61,7 @@ def health_catalog_tool_phase(event):
 
 
 class TrustedHealthFinalAnswerStream:
-    """只接受当前请求专用无工具最终调用，逐完整句段校验后公开。"""
+    """只接受当前请求专用最终调用的候选，完整句段校验后公开。"""
 
     def __init__(self, validate, *, request_id, run_id, thread_id):
         self.validate = validate
@@ -71,29 +72,41 @@ class TrustedHealthFinalAnswerStream:
         self.checked = 0
         self.finished = False
         self.citations = None
+        self.segmented = False
+        self.segment_index = 0
 
     async def consume(self, event: dict) -> dict | None:
         """忽略普通custom和其他执行的事件，禁止偏移缺口与中途换消息。"""
         if not isinstance(event, dict) or any(event.get(key) != value for key, value in self.route.items()):
             return None
         kind = event.get("type")
-        if kind not in {"health_final_answer_start", "health_final_answer_delta", "health_final_answer_end"}:
+        if kind not in {
+            "health_final_answer_start",
+            "health_final_answer_delta",
+            "health_final_answer_segment",
+            "health_final_answer_end",
+        }:
             return None
         message_id = event.get("message_id")
         if not isinstance(message_id, str) or not message_id:
             return None
         if kind == "health_final_answer_start":
-            if self.message_id and self.message_id != message_id:
+            if self.message_id:
                 raise HealthVisionError("answer_stream_conflict", "答复流发生变化，请重新提交咨询", 409)
             self.message_id = message_id
             self.citations = event.get("citations")
+            self.segmented = event.get("format") == "segments_v1"
             return None
         if not self.message_id or message_id != self.message_id or self.finished:
             return None
+        if kind == "health_final_answer_segment":
+            return await self._consume_segment(event)
         offset = event.get("offset")
         if type(offset) is not int or offset < 0:
             raise HealthVisionError("answer_stream_offset", "答复流不完整，请重新提交咨询", 409)
         if kind == "health_final_answer_delta":
+            if self.segmented:
+                raise HealthVisionError("answer_stream_conflict", "段落流不能混入旧正文格式", 409)
             text = event.get("content")
             if not isinstance(text, str) or not text:
                 return None
@@ -131,6 +144,40 @@ class TrustedHealthFinalAnswerStream:
         delta = {"content": self.prefix[self.published : boundary], "offset": self.published, "message_id": message_id}
         self.published = boundary
         return delta
+
+    async def _consume_segment(self, event):
+        """完整段落按累计引用校验成功后才提交本地前缀状态。"""
+        text, offset, index = event.get("content"), event.get("offset"), event.get("segment_index")
+        if (
+            not self.segmented
+            or self.segment_index >= 64
+            or type(index) is not int
+            or index != self.segment_index
+            or type(offset) is not int
+            or offset != len(self.prefix)
+            or not isinstance(text, str)
+            or not text
+            or self.prefix
+            and not text.startswith("\n\n")
+            or len(self.prefix) + len(text) > MAX_PREFIX_CHARS
+        ):
+            raise HealthVisionError("answer_stream_offset", "答复段落顺序或偏移无法核对", 409)
+        try:
+            segment = ConsultationAnswer(answer=text, citations=event.get("citations"))
+        except ValueError as error:
+            raise HealthVisionError("citation_invalid", "段落引用格式无法核对", 409) from error
+        references = {(ref["kind"], ref["id"]): ref for ref in self.citations or []}
+        for ref in segment.citations:
+            value = ref.model_dump(mode="json")
+            references.setdefault((value["kind"], value["id"]), value)
+        refs = list(references.values())
+        prefix = self.prefix + text
+        # 完整段已携带引用，校验失败不能暂存等待后续段补齐。
+        await self.validate(prefix, refs=refs)
+        self.prefix, self.citations = prefix, refs
+        self.checked = self.published = len(prefix)
+        self.segment_index += 1
+        return {"content": text, "offset": offset, "message_id": self.message_id}
 
     def _complete_boundary(self):
         """引用及文件名括号完整闭合后，才在句号、换行或段落末公开。"""

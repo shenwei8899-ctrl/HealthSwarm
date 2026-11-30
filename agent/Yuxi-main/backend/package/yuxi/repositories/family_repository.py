@@ -130,6 +130,20 @@ class FamilyRepository:
             )
         )
 
+    async def linked_health_members(self, fid, member_ids):
+        """在当前家庭内批量读取目录成员的健康对象关联。"""
+        from yuxi.storage.postgres.models_health import HealthFamilyProfileLink
+
+        if not member_ids:
+            return {}
+        rows = await self.db.execute(
+            select(HealthFamilyProfileLink.source_member_id, HealthFamilyProfileLink.member_id).where(
+                HealthFamilyProfileLink.family_id == fid,
+                HealthFamilyProfileLink.source_member_id.in_(member_ids),
+            )
+        )
+        return dict(rows.all())
+
     async def linked_weight_target_member(self, fid, mid, rid):
         """只失效最高专业投影明确选中的体重，不把新实测当作自动替换。"""
         from yuxi.storage.postgres.models_health import HealthProfileSnapshot

@@ -263,17 +263,32 @@ class HealthFamilyProfileRepository:
 
     async def record_use(self, run, payload):
         """外呼前持久化依赖；不复制健康正文。"""
-        if payload.get("status") != "ready":
+        await self.record_uses(run, [payload])
+
+
+    async def record_uses(self, run, payloads):
+        """同一外呼的档案依赖批量登记，仅解析一次运行成员。"""
+        payloads = {
+            (item["source"]["source_member_id"], item["source"]["version"], item["source_hash"]): item
+            for item in payloads
+            if item.get("status") == "ready"
+        }
+        if not payloads:
             return
-        source = payload["source"]
+        member_id = await self.run_member(run)
         await self.session.execute(
             insert(HealthFamilyProfileUse)
             .values(
-                run_id=run.id,
-                payload_hash=payload["source_hash"],
-                member_id=await self.run_member(run),
-                source_member_id=source["source_member_id"],
-                version=source["version"],
+                [
+                    {
+                        "run_id": run.id,
+                        "payload_hash": digest,
+                        "member_id": member_id,
+                        "source_member_id": source_id,
+                        "version": version,
+                    }
+                    for source_id, version, digest in sorted(payloads)
+                ]
             )
             .on_conflict_do_nothing()
         )

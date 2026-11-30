@@ -139,7 +139,9 @@ class HealthConsultationAgent(BaseAgent):
                 HealthCatalogMiddleware(),
                 HealthAiBudgetMiddleware("consultation" if ordinary else "indicator_review"),
                 HealthCitationMiddleware(),
-                HealthFinalAnswerMiddleware(fast_family_knowledge=ordinary and not isinstance(handoff, dict)),
+                HealthFinalAnswerMiddleware(
+                    fast_family_knowledge=ordinary and not isinstance(handoff, dict), stream_cited_segments=ordinary
+                ),
                 TokenUsageMiddleware(),
             ],
             context_schema=self.context_schema,

@@ -14,10 +14,13 @@ from langgraph.config import get_stream_writer
 from langgraph.prebuilt.tool_node import ToolRuntime
 from langgraph.types import Command
 
-from yuxi.services.health_evidence_types import ConsultationAnswer, CONSULTATION_CITATIONS_KEY
+from yuxi.services.health_evidence_types import (
+    ConsultationAnswer, ConsultationSegmentedAnswer, CONSULTATION_CITATIONS_KEY,
+)
 from yuxi.services.health_catalog_policy import food_product_intent
 from yuxi.services.health_vision_types import HealthVisionError
 from yuxi.agents.middlewares.health_catalog_context import catalog_selection_ready
+from yuxi.services.health_answer_segments import ConsultationSegmentStream
 
 
 class HealthFinalAnswerState(AgentState):
@@ -45,14 +48,21 @@ def submit_consultation_answer(answer: str, citations: list[dict]) -> str:
     raise RuntimeError("Final answer submissions are consumed by HealthFinalAnswerMiddleware")
 
 
+@tool(args_schema=ConsultationSegmentedAnswer)
+def submit_consultation_segments(segments: list[dict]) -> str:
+    """按顺序提交独立完整的正文段落及其引用，由中间件逐段核对。"""
+    raise RuntimeError("Segment submissions are consumed by HealthFinalAnswerMiddleware")
+
+
 class HealthFinalAnswerMiddleware(AgentMiddleware[HealthFinalAnswerState]):
     """规划轮保留业务工具，最终轮只允许结构化引用结果工具。"""
 
     state_schema = HealthFinalAnswerState
 
-    def __init__(self, *, fast_family_knowledge=False):
+    def __init__(self, *, fast_family_knowledge=False, stream_cited_segments=False):
         """仅普通咨询启用单次科普检索后的正文切换。"""
         self.fast_family_knowledge = fast_family_knowledge
+        self.stream_cited_segments = stream_cited_segments
 
     async def abefore_agent(self, state, runtime):
         """新请求清除旧阶段，同请求恢复保留已完成的资料准备。"""
@@ -128,12 +138,26 @@ class HealthFinalAnswerMiddleware(AgentMiddleware[HealthFinalAnswerState]):
         buffered = bool(family_ids or evidence_ids)
         prompt += "正文不要写资料或证据标记。没有直接支持本题的资料时，如实说明缺口。"
         if buffered:
+            final_tool = submit_consultation_segments if self.stream_cited_segments else submit_consultation_answer
             prompt += (
-                "只调用 submit_consultation_answer 提交最终答复，不输出普通正文或调用其他工具。"
-                "answer 是自然语言正文；citations 是实际采用的引用数组，"
+                f"只调用 {final_tool.name} 提交最终答复，不输出普通正文或调用其他工具。"
+                + (
+                    "每个segment的text是独立完整的自然语言段落；"
+                    if self.stream_cited_segments
+                    else "answer 是自然语言正文；"
+                )
+                + "citations 是实际采用的引用数组，"
                 "每项仅有 kind 和 id；kind 为 family 或 reviewed。相关背景不必引用，无直接依据时数组为空。"
                 "本轮可选 ID：" + json.dumps({"family": family_ids, "reviewed": evidence_ids})
             )
+            if self.stream_cited_segments:
+                prompt += (
+                    "使用segments数组，逐段提交text及该段citations，不传answer字段。"
+                    "首段直接回答本轮问题，不写占位或固定寒暄；每段独立完整，包含必要限定。"
+                    "自然段到齐就结束该段对象，继续下一段；不要将全文塞进第一段。"
+                )
+        else:
+            final_tool = None
         context = request.runtime.context
         route = {
             "request_id": context.request_id,
@@ -142,16 +166,31 @@ class HealthFinalAnswerMiddleware(AgentMiddleware[HealthFinalAnswerState]):
             "message_id": str(uuid4()),
         }
         writer = get_stream_writer()
-        callback = HealthFinalAnswerCallback(writer, route, buffer=buffered, allow_tool_calls=buffered)
+        callback = HealthFinalAnswerCallback(
+            writer,
+            route,
+            buffer=buffered,
+            allow_tool_calls=buffered,
+            segment_sources={"family": family_ids, "reviewed": evidence_ids}
+            if buffered and self.stream_cited_segments
+            else None,
+        )
         callbacks = AsyncCallbackManager.configure(inheritable_callbacks=request.model.callbacks)
         callbacks.add_handler(callback, inherit=False)
         model = request.model.model_copy(update={"callbacks": callbacks})
-        writer({"type": "health_final_answer_start", **route, **({} if buffered else {"citations": []})})
+        writer(
+            {
+                "type": "health_final_answer_start",
+                **route,
+                **({} if buffered else {"citations": []}),
+                **({"format": "segments_v1"} if buffered and self.stream_cited_segments else {}),
+            }
+        )
         response = await handler(
             request.override(
                 model=model,
-                tools=[submit_consultation_answer] if buffered else [],
-                tool_choice=submit_consultation_answer.name if buffered else None,
+                tools=[final_tool] if buffered else [],
+                tool_choice=final_tool.name if buffered else None,
                 response_format=None,
                 system_message=self._system_message(request, prompt),
             )
@@ -162,10 +201,15 @@ class HealthFinalAnswerMiddleware(AgentMiddleware[HealthFinalAnswerState]):
         citations = []
         if buffered:
             calls = message.tool_calls
-            if message.invalid_tool_calls or len(calls) != 1 or calls[0]["name"] != submit_consultation_answer.name:
+            if message.invalid_tool_calls or len(calls) != 1 or calls[0]["name"] != final_tool.name:
                 raise HealthVisionError("citation_invalid", "本次答复未能核对引用，请重新提交问题", 409)
             try:
-                result = ConsultationAnswer.model_validate(calls[0]["args"])
+                if self.stream_cited_segments:
+                    segmented = ConsultationSegmentedAnswer.model_validate(calls[0]["args"])
+                    callback.segments.finish(segmented)
+                    result = segmented.final_answer()
+                else:
+                    result = ConsultationAnswer.model_validate(calls[0]["args"])
                 available = {"family": set(family_ids), "reviewed": set(evidence_ids)}
                 if any(str(ref.id) not in available[ref.kind] for ref in result.citations):
                     raise ValueError("引用不属于本轮")
@@ -192,7 +236,7 @@ class HealthFinalAnswerMiddleware(AgentMiddleware[HealthFinalAnswerState]):
             response.result[0] = message.model_copy(
                 update={"additional_kwargs": {**message.additional_kwargs, CONSULTATION_CITATIONS_KEY: []}}
             )
-        if buffered:
+        if buffered and not self.stream_cited_segments:
             writer(
                 {"type": "health_final_answer_delta", "content": answer, "offset": 0, "citations": citations, **route}
             )
@@ -221,7 +265,11 @@ class HealthFinalAnswerMiddleware(AgentMiddleware[HealthFinalAnswerState]):
             human.additional_kwargs.get("health_request_id") != request_id
             or not isinstance(human.content, str)
             or not self._standalone_education_question(human.text)
-            or any(isinstance(item, ToolMessage) for item in messages[human_index + 1 : -1])
+            or any(
+                isinstance(item, ToolMessage)
+                and (item.name != "query_family_nutrition_knowledge" or item.status == "error")
+                for item in messages[human_index + 1 : -1]
+            )
         ):
             return False
         try:
@@ -238,12 +286,11 @@ class HealthFinalAnswerMiddleware(AgentMiddleware[HealthFinalAnswerState]):
 
     @staticmethod
     def _standalone_education_question(text):
-        """仅对显式的短科普问句提速，个人和业务请求继续使用完整准备流程。"""
+        """通用科普按资料用途判断，不以特定营养词或问句长度限制。"""
         text = text.strip()
         question = text.rstrip("？?")
         return (
-            0 < len(question) <= 80
-            and bool(re.search(r"减脂|减肥|减重|瘦身|营养|膳食|蛋白质|碳水|维生素", question))
+            bool(question)
             and (question != text or bool(re.search(r"吗$|么$|如何|怎么|为什么|什么是|有什么", question)))
             and not re.search(
                 r"[。！!？?；;\n]|我|家人|家里|孩子|老人|怀孕|哺乳|年龄|岁|公斤|kg|BMI|"
@@ -288,20 +335,27 @@ class HealthFinalAnswerMiddleware(AgentMiddleware[HealthFinalAnswerState]):
 
 
 class HealthFinalAnswerCallback(AsyncCallbackHandler):
-    """只绑定本轮最终模型；有引用候选时缓冲输出并校验结果工具参数。"""
+    """只绑定本轮最终模型，按装配选择完整缓冲或解析引用段落。"""
 
     raise_error = True
 
-    def __init__(self, writer, route, *, buffer=False, allow_tool_calls=False):
+    def __init__(self, writer, route, *, buffer=False, allow_tool_calls=False, segment_sources=None):
         """回调状态只存于本次模型调用，不进入 checkpoint 或模型输入。"""
         self.writer = writer
         self.route = dict(route)
         self.offset = 0
         self.buffer = buffer
         self.allow_tool_calls = allow_tool_calls
+        self.segments = (
+            ConsultationSegmentStream(writer, route, segment_sources) if segment_sources is not None else None
+        )
+        self.segment_block = None
 
     async def on_stream_event(self, event, **kwargs):
         """只消费 BaseAgent 的 v3 协议，避免供应商 token 回调和桥接事件重复发布。"""
+        if self.segments is not None:
+            self._segment_event(event)
+            return
         content = event.get("content") or {}
         delta = event.get("delta") or {}
         fields = delta.get("fields") or {}
@@ -317,3 +371,22 @@ class HealthFinalAnswerCallback(AsyncCallbackHandler):
                         {"type": "health_final_answer_delta", "content": text, "offset": self.offset, **self.route}
                     )
                 self.offset += len(text)
+
+    def _segment_event(self, event):
+        """只接收唯一最终工具块，忽略私有普通文本及推理内容。"""
+        kind = event.get("event")
+        content = event.get("content") or {}
+        if kind == "content-block-start" and content.get("type") in {"tool_call", "tool_call_chunk"}:
+            if (
+                self.segment_block is not None
+                or content.get("name") != submit_consultation_segments.name
+                or type(event.get("index")) is not int
+            ):
+                raise HealthVisionError("answer_stream_invalid", "最终段落工具发生变化", 409)
+            self.segment_block = event.get("index")
+        elif kind == "content-block-delta":
+            delta = event.get("delta") or {}
+            if delta.get("type") == "tool-call-delta":
+                if self.segment_block is None or event.get("index") != self.segment_block:
+                    raise HealthVisionError("answer_stream_invalid", "段落工具流不完整", 409)
+                self.segments.feed(delta.get("args"))

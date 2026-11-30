@@ -27,6 +27,12 @@ from yuxi.services.health_vision_types import HealthVisionError
 def production_middleware(name):
     """原样加载独立中间件，Windows 不装载无关的 Linux 文件系统入口。"""
     source = Path(__file__).resolve().parents[3] / f"package/yuxi/agents/middlewares/{name}.py"
+    helper_name = "yuxi.agents.middlewares.health_catalog_context"
+    if helper_name not in sys.modules:
+        helper_spec = importlib.util.spec_from_file_location(helper_name, source.with_name("health_catalog_context.py"))
+        helper = importlib.util.module_from_spec(helper_spec)
+        sys.modules[helper_name] = helper
+        helper_spec.loader.exec_module(helper)
     spec = importlib.util.spec_from_file_location(f"{name}_under_test", source)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
