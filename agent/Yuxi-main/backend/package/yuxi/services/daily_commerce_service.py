@@ -19,6 +19,7 @@ from yuxi.services.commerce_sku_selection import direct_sku_matches, match_direc
 
 _CATALOG_PROBE_TTL_SECONDS = 30.0
 _catalog_snapshot: dict | None = None
+_product_catalog_snapshot: dict | None = None
 _catalog_last_probe = 0.0
 _catalog_refresh_lock = asyncio.Lock()
 
@@ -74,8 +75,9 @@ async def commerce_request(method, path, payload=None, *, request_id=None):
 
 def reset_catalog_cache():
     """清空进程内目录快照；供进程生命周期和确定性测试使用。"""
-    global _catalog_snapshot, _catalog_last_probe, _catalog_refresh_lock
+    global _catalog_snapshot, _product_catalog_snapshot, _catalog_last_probe, _catalog_refresh_lock
     _catalog_snapshot = None
+    _product_catalog_snapshot = None
     _catalog_last_probe = 0.0
     _catalog_refresh_lock = asyncio.Lock()
 
@@ -113,30 +115,40 @@ async def _load_full_catalog(expected_version):
     raise HealthVisionError("catalog_changed", "食材目录正在更新，请稍后重试", 503)
 
 
-async def current_catalog(category_codes=None):
-    """短周期探测版本；版本未变复用全量快照并在内存按分类过滤。"""
-    global _catalog_snapshot, _catalog_last_probe
-    if category_codes is not None and (
-        not isinstance(category_codes, list)
-        or not 1 <= len(category_codes) <= 4
-        or any(not isinstance(code, str) or not code or len(code) > 50 for code in category_codes)
-    ):
-        raise HealthVisionError("catalog_category_invalid", "商品分类选择无效", 422)
+async def _ensure_catalog_snapshot():
+    """短周期探测版本；版本未变复用内存全量快照，避免重复深拷贝。"""
+    global _catalog_snapshot, _product_catalog_snapshot, _catalog_last_probe
     now = time.monotonic()
     if _catalog_snapshot is not None and now - _catalog_last_probe < _CATALOG_PROBE_TTL_SECONDS:
-        return _filtered_catalog(_catalog_snapshot, category_codes)
+        return _catalog_snapshot
     async with _catalog_refresh_lock:
         now = time.monotonic()
         if _catalog_snapshot is not None and now - _catalog_last_probe < _CATALOG_PROBE_TTL_SECONDS:
-            return _filtered_catalog(_catalog_snapshot, category_codes)
+            return _catalog_snapshot
         summary = await commerce_request("GET", "/api/v1/integration/ai/catalog/version")
         version = summary.get("catalog_version")
         if not isinstance(version, str) or not version:
             raise HealthVisionError("catalog_invalid", "商城目录版本无法核对", 503)
         if _catalog_snapshot is None or _catalog_snapshot.get("version") != version:
             _catalog_snapshot = await _load_full_catalog(version)
+            _product_catalog_snapshot = None
         _catalog_last_probe = time.monotonic()
-        return _filtered_catalog(_catalog_snapshot, category_codes)
+        return _catalog_snapshot
+
+
+async def _current_catalog_impl(category_codes=None):
+    """短周期探测版本；版本未变复用全量快照并在内存按分类过滤。"""
+    if category_codes is not None and (
+        not isinstance(category_codes, list)
+        or not 1 <= len(category_codes) <= 4
+        or any(not isinstance(code, str) or not code or len(code) > 50 for code in category_codes)
+    ):
+        raise HealthVisionError("catalog_category_invalid", "商品分类选择无效", 422)
+    snapshot = await _ensure_catalog_snapshot()
+    return _filtered_catalog(snapshot, category_codes)
+
+
+current_catalog = _current_catalog_impl
 
 
 def group_catalog_products(items):
@@ -172,8 +184,17 @@ def group_catalog_products(items):
 
 async def current_product_catalog(category_codes=None):
     """读取动态商城目录并按商品聚合全部已发布规格。"""
-    catalog = await current_catalog(category_codes)
-    return {"version": catalog["version"], "items": group_catalog_products(catalog["items"])}
+    global _product_catalog_snapshot
+    if category_codes is not None or current_catalog is not _current_catalog_impl:
+        catalog = await current_catalog(category_codes)
+        return {"version": catalog["version"], "items": group_catalog_products(catalog["items"])}
+    snapshot = await _ensure_catalog_snapshot()
+    if _product_catalog_snapshot is None or _product_catalog_snapshot.get("version") != snapshot["version"]:
+        _product_catalog_snapshot = {
+            "version": snapshot["version"],
+            "items": group_catalog_products(snapshot["items"]),
+        }
+    return {"version": _product_catalog_snapshot["version"], "items": list(_product_catalog_snapshot["items"])}
 
 
 async def refresh_purchase_items(items, catalog, saved_items):

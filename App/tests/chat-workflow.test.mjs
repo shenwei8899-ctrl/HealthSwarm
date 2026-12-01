@@ -2303,12 +2303,36 @@ test('verified current menu starts swap reads and opens a loading sheet while ch
  try{
   loading=p.load();await flush();await flush()
   assert.equal(p.entryReady.value,false);assert.equal(p.todayMenu.verified,true)
-  assert.equal(p.swapEnabled.value,true);assert.equal(calls.length,0)
-  const plan=p.todayMenu.plan,item=plan.meals[0],dish=item.meal.dishes[0]
+  assert.equal(p.swapEnabled.value,true);assert.equal(calls.length,1)
+  const firstPrefetched=calls[0].path.match(/meal_type=([^&]+)/)?.[1]
+  const plan=p.todayMenu.plan
+  const item=plan.meals.find(meal=>meal.meal_type!==firstPrefetched)||plan.meals[0],dish=item.meal.dishes[0]
   await p.showTodayMeal(item);await flush()
-  assert.match(calls[0].path,/meal_type=breakfast/)
+  assert.equal(calls.some(call=>call.path.includes(`meal_type=${item.meal_type}`)),true)
+  const beforeOpenCount=calls.length
   p.openDishSwap({item,dish,plan})
   assert.equal(p.dishSwap.open,true);assert.equal(p.dishSwap.target.status,'loading')
-  await flush();assert.equal(calls.length,2)
+  await flush();assert.equal(calls.length,beforeOpenCount+1)
+  assert.match(calls.at(-1).path,new RegExp(`meal_type=${item.meal_type}&dish_key=`))
  }finally{gate.resolve();if(loading)await loading;p.dispose()}
+})
+
+test('swap prefetch stays paused while meal generation or pending plan task is active',async()=>{
+ const menu=automaticMenu(),calls=[]
+ const generatingPlan={...menu.ready(),pending:{status:'queued',request_id:'req-gen-1'}}
+ menu.setPlan(generatingPlan)
+ const p=workflow({route:{},todayMenu:menu.config,swap:{
+  context:()=> 'account-a',family:()=> 'family-a',day:()=> '2026-10-28',
+  send:options=>{calls.push(options);return new Promise(()=>{})},
+ }})
+ try{
+  await p.load();await flush();await flush()
+  assert.equal(p.todayMenu.verified,true)
+  assert.equal(p.swapEnabled.value,false)
+  assert.equal(calls.length,0)
+  menu.setPlan({...menu.ready(),version:4,pending:null})
+  await p.reloadToday();await flush();await flush()
+  assert.equal(p.swapEnabled.value,true)
+  assert.equal(calls.length,1)
+ }finally{p.dispose()}
 })

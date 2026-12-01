@@ -117,7 +117,7 @@ export function createDishSwap({ state, send=request, context=storageContext, fa
     for(const mealType of types){
       if(ticket!==generation||owner!==context())return
       const key=targetKey({mealType})
-      if(statuses.get(key)?.status==='ready')continue
+      if(statuses.get(key)?.status==='ready'||timers.has(key))continue
       await load(value,0,false,{mealType})
     }
   }

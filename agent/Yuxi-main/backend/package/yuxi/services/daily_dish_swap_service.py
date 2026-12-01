@@ -14,8 +14,19 @@ from yuxi.services.health_vision_types import HealthVisionError
 from yuxi.services.meal_dish_service import dish_key, freeze_origin, read_origin
 
 
+_SWAP_DOCS_BY_FP = {}
+_PUBLIC_CATALOG_INDEX_CACHE = {}
+
+
+def reset_swap_caches():
+    """清理单菜候选的公共菜谱与公共商品内存缓存。"""
+    prepared_swap_documents.cache_clear()
+    _SWAP_DOCS_BY_FP.clear()
+    _PUBLIC_CATALOG_INDEX_CACHE.clear()
+
+
 async def swap_candidates(uid, family_id, day, version, *, meal_type=None, dish_key_filter=None):
-    """一次回读全日候选，调用方按菜展示零至三张卡。"""
+    """一次回读全日或目标餐次候选，调用方按菜展示零至三张卡。"""
     from yuxi.services.reference_recipe_presentation import defer_recipe_images
 
     with defer_recipe_images():
@@ -24,7 +35,9 @@ async def swap_candidates(uid, family_id, day, version, *, meal_type=None, dish_
 
         require_today(day)
         async with pg_manager.get_async_session_context() as session:
-            plan = await read_current_plan(uid, family_id, day, session=session)
+            plan = await read_current_plan(
+                uid, family_id, day, session=session, meal_type=meal_type, include_display=False
+            )
             require_version(plan, version)
             return {
                 "date": str(day),
@@ -173,7 +186,6 @@ async def plan_candidates(session, uid, family_id, plan, *, meal_type=None, dish
         reference_recipe_media,
         eligible_reference_skus,
     )
-    from yuxi.services.reference_recipe_index import reference_recipe_rows
     from yuxi.services.reference_recipe_variety import variety_context, dish_keys
 
     selected_meals = [meal for meal in plan["meals"] if meal_type is None or meal["meal_type"] == meal_type]
@@ -190,11 +202,15 @@ async def plan_candidates(session, uid, family_id, plan, *, meal_type=None, dish
     if all(meal["meal_type"] in stale_meals for meal in selected_meals):
         return [{"meal_type": meal["meal_type"], "dishes": []} for meal in selected_meals]
 
-    rows = await reference_recipe_rows(session)
-    documents = await asyncio.to_thread(prepared_swap_documents, tuple(tuple(row) for row in rows))
+    documents, docs_by_kind = await _load_swap_documents(session)
     verified_documents = {}
-    products = (await current_product_catalog())["items"]
-    occupied = set().union(*(dish_keys(d) for m in plan["meals"] for d in m["meal"]["dishes"]))
+    catalog = await current_product_catalog()
+    products = catalog["items"]
+    catalog_version = catalog.get("version")
+    occupied = set().union(
+        *(dish_keys(d) for m in plan["meals"] for d in m["meal"]["dishes"]),
+        *(dish_keys(d) for d in plan.get("occupied_dishes", [])),
+    )
     result = []
     for meal in selected_meals:
         if meal["meal_type"] in stale_meals:
@@ -213,21 +229,37 @@ async def plan_candidates(session, uid, family_id, plan, *, meal_type=None, dish
             await reference_history(session, context["selection"]), context["selection"], context["members"]
         )
         policy["excluded"].update(occupied)
-        safe_products = [
-            p
-            for p in products
-            if not unverified_reference_restrictions(restrictions)
-            and not reference_restriction_conflict(str(p), restrictions)
-        ]
-        if food_restrictions:
-            eligible = eligible_reference_skus(
-                [sku for product in safe_products for sku in product["skus"]], food_restrictions
-            )
-            safe_products = group_catalog_products(eligible)
+        if not restrictions and not food_restrictions:
+            safe_products = products
+        else:
+            safe_products = [
+                p
+                for p in products
+                if not unverified_reference_restrictions(restrictions)
+                and not reference_restriction_conflict(str(p), restrictions)
+            ]
+            if food_restrictions:
+                eligible = eligible_reference_skus(
+                    [sku for product in safe_products for sku in product["skus"]], food_restrictions
+                )
+                safe_products = group_catalog_products(eligible)
         from yuxi.services.reference_recipe_matching import ReferenceProductIndex
 
-        product_index = ReferenceProductIndex(safe_products)
-        match_cache = {}
+        if not restrictions and not food_restrictions and catalog_version and safe_products:
+            cached_catalog = _PUBLIC_CATALOG_INDEX_CACHE.get(catalog_version)
+            if cached_catalog is None:
+                cached_catalog = (
+                    ReferenceProductIndex(safe_products),
+                    _available_products_map(safe_products),
+                    {},
+                )
+                _PUBLIC_CATALOG_INDEX_CACHE.clear()
+                _PUBLIC_CATALOG_INDEX_CACHE[catalog_version] = cached_catalog
+            product_index, available_products, match_cache = cached_catalog
+        else:
+            product_index = ReferenceProductIndex(safe_products)
+            available_products = _available_products_map(safe_products)
+            match_cache = {}
         rows = []
         for original in meal["meal"]["dishes"]:
             if dish_key_filter and dish_key(original) != dish_key_filter:
@@ -248,6 +280,8 @@ async def plan_candidates(session, uid, family_id, plan, *, meal_type=None, dish
                     product_index=product_index,
                     match_cache=match_cache,
                     food_restrictions=food_restrictions,
+                    docs_by_kind=docs_by_kind,
+                    available_products=available_products,
                 )
                 for candidate in ranked:
                     keys = dish_keys(candidate["dish"])
@@ -303,6 +337,27 @@ async def plan_candidates(session, uid, family_id, plan, *, meal_type=None, dish
     return result
 
 
+async def _load_swap_documents(session):
+    """按公共菜谱指纹复用已解析和分组结果，避免每次拉取全量正文。"""
+    from yuxi.services.reference_recipe_index import reference_recipe_fingerprint, reference_recipe_rows
+
+    if session is not None:
+        fp = await reference_recipe_fingerprint(session)
+        cached = _SWAP_DOCS_BY_FP.get(fp)
+        if cached is not None:
+            return cached
+        rows = await reference_recipe_rows(session)
+        documents = await asyncio.to_thread(prepared_swap_documents, tuple(tuple(row) for row in rows))
+        docs_by_kind = await asyncio.to_thread(group_swap_documents, documents)
+        _SWAP_DOCS_BY_FP.clear()
+        _SWAP_DOCS_BY_FP[fp] = (documents, docs_by_kind)
+        return documents, docs_by_kind
+    rows = await reference_recipe_rows(session)
+    documents = await asyncio.to_thread(prepared_swap_documents, tuple(tuple(row) for row in rows))
+    docs_by_kind = await asyncio.to_thread(group_swap_documents, documents)
+    return documents, docs_by_kind
+
+
 @lru_cache(maxsize=2)
 def prepared_swap_documents(rows):
     """仅按公共菜谱分片内容复用准备结果，不缓存家庭限制和候选。"""
@@ -311,8 +366,55 @@ def prepared_swap_documents(rows):
     return tuple(prepare_reference_documents(rows, include_recall=False))
 
 
+def group_swap_documents(documents):
+    """预先按菜品类型分组，排序时只遍历同类型参考菜谱。"""
+    from yuxi.services.reference_meal_composition import is_plain_reference_staple
+
+    grouped = {}
+    for document in documents:
+        parsed = document["parsed"]
+        if not parsed or parsed.review_sections:
+            continue
+        if is_plain_reference_staple(parsed.name, parsed.ingredients):
+            continue
+        kind = recipe_kind(parsed.name, parsed.ingredients)
+        if not kind:
+            continue
+        grouped.setdefault(kind, []).append(document)
+    return {kind: tuple(items) for kind, items in grouped.items()}
+
+
+def _available_products_map(products):
+    """预建在售且有库存的商品索引和最低单价，避免排序内层线性扫描。"""
+    available = {}
+    for product in products:
+        available_skus = [
+            sku
+            for sku in product.get("skus", [])
+            if sku.get("sale_status") == "available" and sku.get("available_quantity", 0) > 0
+        ]
+        if not available_skus:
+            continue
+        pid = str(product["product_id"])
+        if pid in available:
+            continue
+        prices = [sku["price_cent"] for sku in available_skus if type(sku.get("price_cent")) is int]
+        available[pid] = (product, min(prices) if prices else 0)
+    return available
+
+
 def rank_candidates(
-    original, documents, products, restrictions, policy, *, product_index=None, match_cache=None, food_restrictions=()
+    original,
+    documents,
+    products,
+    restrictions,
+    policy,
+    *,
+    product_index=None,
+    match_cache=None,
+    food_restrictions=(),
+    docs_by_kind=None,
+    available_products=None,
 ):
     """只按菜品类型和现实准备条件排序，不读取热量或营养数据。"""
     from yuxi.services.reference_meal_plan_service import reference_restriction_conflict, reference_product_group
@@ -325,13 +427,16 @@ def rank_candidates(
         return []
     product_index = product_index or ReferenceProductIndex(products)
     match_cache = {} if match_cache is None else match_cache
+    available_products = _available_products_map(products) if available_products is None else available_products
+    candidate_docs = docs_by_kind.get(kind, ()) if docs_by_kind is not None else documents
     ranked = []
-    for document in documents:
+    for document in candidate_docs:
         parsed = document["parsed"]
-        if not parsed or parsed.review_sections or recipe_kind(parsed.name, parsed.ingredients) != kind:
-            continue
-        if is_plain_reference_staple(parsed.name, parsed.ingredients):
-            continue
+        if docs_by_kind is None:
+            if not parsed or parsed.review_sections or recipe_kind(parsed.name, parsed.ingredients) != kind:
+                continue
+            if is_plain_reference_staple(parsed.name, parsed.ingredients):
+                continue
         dish = {
             **document["source"],
             "name": parsed.name,
@@ -356,29 +461,12 @@ def rank_candidates(
         matches = match_cache[ingredient_key]
         mapped, gaps, cost = {}, [], 0
         for match in matches:
-            product = next(
-                (
-                    p
-                    for p in products
-                    if str(p["product_id"]) == match["product_id"]
-                    and any(
-                        s.get("sale_status") == "available" and s.get("available_quantity", 0) > 0
-                        for s in p.get("skus", [])
-                    )
-                ),
-                None,
-            )
-            if product:
+            found = available_products.get(str(match["product_id"])) if match.get("product_id") is not None else None
+            if found:
+                product, min_price = found
                 pid = str(product["product_id"])
                 mapped.setdefault(pid, reference_product_group(product))["ingredient_refs"].append(match["ingredient"])
-                prices = [
-                    s["price_cent"]
-                    for s in product["skus"]
-                    if type(s.get("price_cent")) is int
-                    and s.get("sale_status") == "available"
-                    and s.get("available_quantity", 0) > 0
-                ]
-                cost += min(prices) if prices else 0
+                cost += min_price
             else:
                 reason = {
                     "cooking_water": "not_sold",

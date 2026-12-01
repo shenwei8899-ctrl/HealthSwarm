@@ -176,6 +176,40 @@ async def reference_menu_search(
     return await asyncio.get_running_loop().run_in_executor(_SEARCH_EXECUTOR, search)
 
 
+async def reference_recipe_fingerprint(session):
+    """轻量核对参考菜谱目录与分片版本，避免未变更时重复拉取全量正文。"""
+    rows = (
+        await session.execute(
+            select(
+                KnowledgeFile.file_id,
+                KnowledgeFile.kb_id,
+                KnowledgeFile.filename,
+                KnowledgeFile.content_hash,
+                KnowledgeChunk.chunk_id,
+                KnowledgeChunk.updated_at,
+            )
+            .join(KnowledgeChunk, KnowledgeChunk.file_id == KnowledgeFile.file_id)
+            .where(
+                KnowledgeFile.kb_id.in_(configured_health_kb_ids("health-meal-planner")),
+                KnowledgeChunk.kb_id == KnowledgeFile.kb_id,
+                KnowledgeFile.is_folder.is_(False),
+                KnowledgeFile.status == "indexed",
+                cast(KnowledgeFile.processing_params, JSONB).contains({RECIPE_SEARCH_EXCLUDED: True}).is_not(True),
+                or_(
+                    KnowledgeFile.filename.startswith("家常菜谱_", autoescape=True),
+                    KnowledgeFile.filename.startswith("烹饪菜谱"),
+                    KnowledgeFile.filename.startswith("USDA家庭菜谱"),
+                ),
+            )
+            .order_by(KnowledgeFile.file_id, KnowledgeChunk.chunk_index, KnowledgeChunk.id)
+        )
+    ).all()
+    return tuple(
+        (file_id, kb_id, filename, file_hash, chunk_id, updated_at.isoformat() if updated_at is not None else "")
+        for file_id, kb_id, filename, file_hash, chunk_id, updated_at in rows
+    )
+
+
 async def reference_recipe_rows(session):
     """读取固定知识库中可用于参考餐单的真实菜谱分片。"""
     rows = (

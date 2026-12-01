@@ -504,3 +504,162 @@ def test_daily_plan_response_exposes_swappable_without_leaking_origin():
     assert by_meal["breakfast"][0]["swappable"] is False
     assert [d["swappable"] for d in by_meal["lunch"]] == [True, True, False]
     assert by_meal["dinner"][0]["swappable"] is False
+
+
+def test_rank_candidates_grouped_and_indexed_matches_full_scan():
+    """按菜品类型预分组和商品索引查找与全量扫描排序结果一致。"""
+    from yuxi.services.daily_dish_swap_service import _available_products_map, group_swap_documents
+
+    docs = documents(["荷塘月色", "菠菜汤", "米饭", "炒西兰花", "清炒菠菜", "红烧牛肉"])
+    docs[0]["parsed"] = type(docs[0]["parsed"])("荷塘月色", ("莲藕 100克",), ("炒熟",))
+    docs[3]["parsed"] = type(docs[3]["parsed"])("炒西兰花", ("西兰花 100克",), ("炒熟",))
+    products = [
+        {
+            "product_id": "spinach",
+            "product_name": "菠菜",
+            "skus": [
+                {"sku_id": "s0", "sale_status": "unavailable", "available_quantity": 0, "price_cent": 200},
+                {"sku_id": "s1", "sale_status": "available", "available_quantity": 5, "price_cent": 600},
+                {"sku_id": "s2", "sale_status": "available", "available_quantity": 2, "price_cent": 450},
+            ],
+        },
+        {
+            "product_id": "broccoli",
+            "product_name": "西兰花",
+            "skus": [{"sku_id": "b1", "sale_status": "available", "available_quantity": 3, "price_cent": 800}],
+        },
+    ]
+    baseline = rank_candidates({"name": "菠菜"}, docs, products, [], policy())
+    optimized = rank_candidates(
+        {"name": "菠菜"},
+        docs,
+        products,
+        [],
+        policy(),
+        docs_by_kind=group_swap_documents(docs),
+        available_products=_available_products_map(products),
+    )
+    assert optimized == baseline
+    assert [item["dish"]["name"] for item in optimized] == ["清炒菠菜", "炒西兰花", "荷塘月色"]
+
+
+@pytest.mark.asyncio
+async def test_swap_candidates_requests_single_meal_without_display(monkeypatch):
+    """单餐候选查询向 read_current_plan 透传 meal_type 并跳过展示装配。"""
+    from contextlib import asynccontextmanager
+    from yuxi.services import daily_dish_swap_service as swap
+    from yuxi.services import daily_meal_plan_service as daily
+    from yuxi.storage.postgres.manager import pg_manager
+
+    @asynccontextmanager
+    async def session():
+        yield "fake-session"
+
+    captured = {}
+
+    async def read(uid, family_id, day, session=None, *, meal_type=None, include_display=True):
+        captured.update(meal_type=meal_type, include_display=include_display)
+        return {"version": 5, "meals": [], "occupied_dishes": [{"name": "清炒菠菜"}]}
+
+    monkeypatch.setattr(swap, "require_today", lambda day: None)
+    monkeypatch.setattr(pg_manager, "get_async_session_context", session)
+    monkeypatch.setattr(daily, "read_current_plan", read)
+    monkeypatch.setattr(swap, "plan_candidates", AsyncMock(return_value=[]))
+
+    await swap.swap_candidates("actor", "family", "2026-12-01", 5, meal_type="lunch")
+    assert captured == {"meal_type": "lunch", "include_display": False}
+
+
+@pytest.mark.asyncio
+async def test_plan_candidates_excludes_occupied_dishes_and_reuses_public_caches(monkeypatch):
+    """单餐读取仍按 occupied_dishes 跨餐去重，并复用未变更的公共菜谱与公共商品缓存。"""
+    from yuxi.repositories import reference_variety_repository as history
+    from yuxi.services import daily_commerce_service as commerce
+    from yuxi.services import daily_dish_swap_service as swap
+    from yuxi.services import reference_meal_plan_service as reference
+    from yuxi.services import reference_recipe_index as index
+    from yuxi.services import reference_recipe_matching as matching
+
+    swap.reset_swap_caches()
+    docs = documents(["炒西兰花", "炒白菜", "炒豆腐", "清炒菠菜"])
+    fingerprints = iter([(("0", "kb", "a", "h1", "c0", "t1"),), (("0", "kb", "a", "h1", "c0", "t1"),), (("0", "kb", "a", "h2", "c0", "t2"),)])
+    rows_mock = AsyncMock(return_value=[("0", "kb", "a", "h1", "c0", "content")])
+    fp_mock = AsyncMock(side_effect=lambda _: next(fingerprints))
+    monkeypatch.setattr(index, "reference_recipe_fingerprint", fp_mock)
+    monkeypatch.setattr(index, "reference_recipe_rows", rows_mock)
+    monkeypatch.setattr(index, "prepare_reference_documents", lambda _, **kwargs: docs)
+    product = {
+        "product_id": "spinach",
+        "product_name": "菠菜",
+        "skus": [{"sku_id": "s1", "sale_status": "available", "available_quantity": 5, "price_cent": 600}],
+    }
+    monkeypatch.setattr(
+        commerce, "current_product_catalog", AsyncMock(return_value={"version": "cat-v1", "items": [product]})
+    )
+    monkeypatch.setattr(history, "reference_history", AsyncMock(return_value=[]))
+    monkeypatch.setattr(
+        reference,
+        "recipe_document",
+        AsyncMock(side_effect=lambda _, fid, cid: next({**d["source"], **d} for d in docs if d["source"]["file_id"] == fid)),
+    )
+    restrictions_holder = {"items": []}
+
+    async def fake_context(*args, **kwargs):
+        return {
+            "members": [{"id": "m1", "avoidances": []}],
+            "memory_restrictions": list(restrictions_holder["items"]),
+            "selection": {"family_id": "family", "plan_date": "2026-12-01"},
+            "sources": {},
+        }
+
+    monkeypatch.setattr(swap, "meal_context", fake_context)
+    orig_match = matching.reference_ingredient_matches
+    monkeypatch.setattr(matching, "reference_ingredient_matches", count_matches := Mock(wraps=orig_match))
+
+    original = {"name": "荷塘月色", "origin": {"source": {"kind": "reference", "id": "source"}}}
+    plan = {
+        "date": "2026-12-01",
+        "version": 1,
+        "meals": [{"meal_type": "lunch", "members": [{"id": "m1"}], "meal": {"dishes": [original]}}],
+        "occupied_dishes": [{"name": "炒西兰花"}],
+    }
+    first = await swap.plan_candidates(object(), "actor", "family", plan, meal_type="lunch")
+    names = [c["dish"]["name"] for c in first[0]["dishes"][0]["candidates"]]
+    assert "炒西兰花" not in names
+    assert len(names) == 3
+    assert rows_mock.await_count == 1
+    assert count_matches.call_count == 1
+
+    # 同一指纹、同一无限制目录版本：不重拉全量菜谱，也不重算公共食材匹配
+    await swap.plan_candidates(object(), "actor", "family", plan, meal_type="lunch")
+    assert rows_mock.await_count == 1
+    assert count_matches.call_count == 1
+
+    # 菜谱指纹变化且存在家庭限制：重拉菜谱且不使用公共商品匹配缓存
+    restrictions_holder["items"] = ["牛肉"]
+    await swap.plan_candidates(object(), "actor", "family", plan, meal_type="lunch")
+    assert rows_mock.await_count == 2
+    assert count_matches.call_count == 2
+    swap.reset_swap_caches()
+
+
+@pytest.mark.asyncio
+async def test_current_product_catalog_caches_grouped_snapshot_until_version_changes(monkeypatch):
+    """未传分类过滤且未打桩 current_catalog 时，按目录版本复用商品聚合快照。"""
+    from yuxi.services import daily_commerce_service as commerce
+
+    commerce.reset_catalog_cache()
+    sku_v1 = {"sku_id": "s1", "product_id": "p1", "product_name": "菠菜", "sale_status": "available", "available_quantity": 3}
+    sku_v2 = {"sku_id": "s2", "product_id": "p2", "product_name": "豆腐", "sale_status": "available", "available_quantity": 4}
+    snapshots = iter([{"version": "v1", "items": [sku_v1]}, {"version": "v1", "items": [sku_v1]}, {"version": "v2", "items": [sku_v2]}])
+    monkeypatch.setattr(commerce, "_ensure_catalog_snapshot", AsyncMock(side_effect=lambda: next(snapshots)))
+    orig_group = commerce.group_catalog_products
+    monkeypatch.setattr(commerce, "group_catalog_products", count_group := Mock(wraps=orig_group))
+
+    first = await commerce.current_product_catalog()
+    second = await commerce.current_product_catalog()
+    third = await commerce.current_product_catalog()
+    assert first["version"] == "v1" and second["version"] == "v1"
+    assert third["version"] == "v2" and third["items"][0]["product_id"] == "p2"
+    assert count_group.call_count == 2
+    commerce.reset_catalog_cache()

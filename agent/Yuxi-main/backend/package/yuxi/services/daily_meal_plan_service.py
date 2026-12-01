@@ -61,7 +61,87 @@ async def read_published_formal_source(session, family_id, day, ref):
     return arrangement
 
 
-async def read_current_plan(uid, family_id, day, session=None):
+async def _collect_occupied_dishes(session, row, refs, sources, target_meals):
+    """单餐读取时轻量收集其他餐次的菜品身份用于去重，不重验授权、媒体或商品。"""
+    from yuxi.services.meal_dish_service import dish_key
+
+    previews, arrangements, collected = {}, {}, []
+
+    def append_dish(dish):
+        if not isinstance(dish, dict):
+            return
+        entry = {}
+        if dish.get("name"):
+            entry["name"] = dish["name"]
+        fid = (dish.get("source") or {}).get("file_id") or dish.get("file_id")
+        if fid:
+            entry["file_id"] = fid
+        if entry:
+            collected.append(entry)
+
+    async def reference_dishes(ref_id, meal_kind):
+        key = ("reference", ref_id, None)
+        if key in sources:
+            meals_list = sources[key].get("meals", [])
+        else:
+            if ref_id not in previews:
+                previews[ref_id] = await session.get(HealthInitialPlanPreview, ref_id)
+            preview = previews[ref_id]
+            meals_list = (preview.snapshot or {}).get("meals", []) if preview else []
+        meal = next((item for item in meals_list if item.get("meal_type", item.get("type")) == meal_kind), None)
+        return (meal or {}).get("dishes", [])
+
+    async def formal_dishes(ref_id, version, meal_kind):
+        key = ("formal", ref_id, version)
+        if key in sources:
+            meals_list = sources[key].get("meals", [])
+        else:
+            if ref_id not in arrangements:
+                arrangements[ref_id] = await session.get(HealthDailyArrangement, ref_id)
+            arrangement = arrangements[ref_id]
+            meals_list = (arrangement.snapshot or {}).get("meals", []) if arrangement else []
+        meal = next((item for item in meals_list if item.get("meal_type", item.get("type")) == meal_kind), None)
+        return (meal or {}).get("dishes", [])
+
+    for kind in MEALS:
+        if kind in target_meals:
+            continue
+        ref = refs.get(kind)
+        if not ref:
+            continue
+        found = []
+        if ref.get("kind") == "reference":
+            found = list(await reference_dishes(ref["id"], kind))
+        elif ref.get("kind") == "formal":
+            found = list(await formal_dishes(ref["id"], ref.get("version"), kind))
+        elif ref.get("kind") == "selection":
+            for origin in ref.get("dish_sources") or []:
+                source_info = origin.get("source") or {}
+                origin_kind = source_info.get("kind")
+                if origin_kind == "replacement":
+                    dish = (origin.get("snapshot") or {}).get("dish")
+                    if dish:
+                        found.append(dish)
+                elif origin.get("frozen"):
+                    found.extend((origin["frozen"].get("meal") or {}).get("dishes", []))
+                elif origin_kind == "reference":
+                    dishes = await reference_dishes(source_info["id"], origin.get("meal_type", kind))
+                    found.extend(d for d in dishes if dish_key(d) == origin.get("dish_key"))
+                elif origin_kind == "formal":
+                    dishes = await formal_dishes(
+                        source_info["id"], source_info.get("version"), origin.get("meal_type", kind)
+                    )
+                    found.extend(d for d in dishes if dish_key(d) == origin.get("dish_key"))
+        if not found and row:
+            saved = (row.archive_meals or {}).get(kind)
+            if saved:
+                found = list(saved.get("dishes", []))
+        for dish in found:
+            append_dish(dish)
+    return collected
+
+
+async def read_current_plan(uid, family_id, day, session=None, *, meal_type=None, include_display=True):
     """回读每个来源并重验权限，结果不会触发模型或写入。"""
     from yuxi.services.reference_meal_plan_service import (
         ReferencePlanSourceChanged,
@@ -70,13 +150,16 @@ async def read_current_plan(uid, family_id, day, session=None):
 
     if session is None:
         async with pg_manager.get_async_session_context() as owned:
-            return await read_current_plan(uid, family_id, day, session=owned)
+            return await read_current_plan(
+                uid, family_id, day, session=owned, meal_type=meal_type, include_display=include_display
+            )
     from yuxi.services.meal_dish_service import selected_source, attach_origins
 
     row = await current_row(session, uid, family_id, day)
     refs = dict(row.meal_sources) if row else {}
     sources, meals, needs_regeneration, regeneration_participants = {}, [], [], {}
     display_reference_items, source_owners = {}, {}
+    target_meals = (meal_type,) if meal_type in MEALS else (() if meal_type is not None else MEALS)
 
     def mark_reference_regeneration(kind, preview):
         """来源失效时仅提示重排，并保留已存餐单供审计。"""
@@ -99,7 +182,7 @@ async def read_current_plan(uid, family_id, day, session=None):
     from yuxi.services.meal_roster_service import current_roster
 
     roster = await current_roster(session, row)
-    for kind in MEALS:
+    for kind in target_meals:
         ref = refs.get(kind)
         if not ref:
             continue
@@ -179,7 +262,7 @@ async def read_current_plan(uid, family_id, day, session=None):
         meal = next((item for item in source["meals"] if item.get("meal_type", item.get("type")) == kind), None)
         if meal is None:
             raise HealthVisionError("daily_plan_source_invalid", "今日计划餐次无法核对", 409)
-        if ref["kind"] == "reference":
+        if ref["kind"] == "reference" and include_display:
             from yuxi.services.reference_meal_plan_service import reference_meal_media
 
             try:
@@ -237,7 +320,7 @@ async def read_current_plan(uid, family_id, day, session=None):
                 }
             )
     saved_items = [item for item in meals if row and item["meal"] is (row.archive_meals or {}).get(item["meal_type"])]
-    if saved_items:
+    if saved_items and include_display:
         from yuxi.services.meal_archive_service import archive_with_images
 
         displayed = (await archive_with_images(session, [row]))[0]
@@ -246,89 +329,93 @@ async def read_current_plan(uid, family_id, day, session=None):
             item["meal"] = by_kind[item["meal_type"]]
     meals.sort(key=lambda item: MEALS.index(item["meal_type"]))
     purchase_options = []
-    for key, source in sources.items():
-        selected = {
-            item["meal_type"]
-            for item in meals
-            if item["source"]["kind"] == key[0]
-            and item["source"]["id"] == key[1]
-            and item.get("purchase_ready") is not False
-        }
-        if not selected:
-            continue
-        original = {item.get("meal_type", item.get("type")) for item in source["meals"]}
-        if key[0] == "reference" and (
-            source.get("product_matches") or source.get("purchase_items") or source.get("purchase_gaps")
-        ):
-            from yuxi.services.reference_meal_plan_service import select_reference_purchase_items
-
-            ingredients = {
-                ingredient
-                for meal in source["meals"]
-                if meal["meal_type"] in selected
-                for dish in meal["dishes"]
-                for ingredient in dish["ingredients"]
-            }
-            if source.get("product_matches"):
-                items = [
-                    {
-                        **product,
-                        "ingredient_refs": [ref for ref in product.get("ingredient_refs", []) if ref in ingredients],
-                    }
-                    for product in display_reference_items[key]
-                    if any(ref in ingredients for ref in product.get("ingredient_refs", []))
-                ]
-            else:
-                items = select_reference_purchase_items(
-                    {**source, "purchase_items": display_reference_items[key]},
-                    sorted(selected),
-                )
-            gaps = [gap for gap in source.get("purchase_gaps", []) if gap["ingredient"] in ingredients]
-            if not items and not gaps:
-                continue
-            purchase_options.append(
-                {
-                    "kind": "reference",
-                    "id": key[1],
-                    "meal_types": sorted(selected),
-                    "items": items,
-                    "ingredient_labels": {
-                        original: translated
-                        for item in meals
-                        if item["source"]["kind"] == key[0] and item["source"]["id"] == key[1]
-                        for dish in item["meal"]["dishes"]
-                        if dish.get("display_zh")
-                        for original, translated in zip(
-                            dish["ingredients"], dish["display_zh"]["ingredients"], strict=True
-                        )
-                    },
-                    "gaps": gaps,
-                    "quantity_notice": "请选择每个商品的购买规格，结算时实时核价和校验库存。"
-                    if source.get("product_matches")
-                    else "数量沿用原餐单的采购建议，可能包含其他餐次份量，请核对包装数量。"
-                    if selected != original
-                    else "请核对商品与包装数量。",
-                }
-            )
-        if key[0] == "formal" and source_owners.get(key) == uid and len(selected) == 3 and selected == original:
-            purchase_options.append({"kind": "formal", "id": key[1], "version": key[2], "meal_types": sorted(selected)})
     formal = None
-    if len(sources) == 1 and len(meals) == 3 and not needs_regeneration:
-        key, source = next(iter(sources.items()))
-        if key[0] == "formal" and source_owners.get(key) == uid:
-            formal = source
-    pending = await pending_request(session, row, viewer_uid=uid) if row else None
-    if pending and pending["status"] == "expired":
-        selection = pending["selection"]
-        if selection["family_id"] != family_id or selection["plan_date"] != day.isoformat():
-            raise HealthVisionError("daily_plan_request_invalid", "过期任务的家庭或日期不符", 409)
-        available = {meal["meal_type"] for meal in meals}
-        for kind in selection["meal_types"]:
-            if kind not in available and kind not in needs_regeneration:
-                needs_regeneration.append(kind)
-                regeneration_participants[kind] = selection["participant_ids"]
-        pending = None
-    return {
+    pending = None
+    if include_display:
+        for key, source in sources.items():
+            selected = {
+                item["meal_type"]
+                for item in meals
+                if item["source"]["kind"] == key[0]
+                and item["source"]["id"] == key[1]
+                and item.get("purchase_ready") is not False
+            }
+            if not selected:
+                continue
+            original = {item.get("meal_type", item.get("type")) for item in source["meals"]}
+            if key[0] == "reference" and (
+                source.get("product_matches") or source.get("purchase_items") or source.get("purchase_gaps")
+            ):
+                from yuxi.services.reference_meal_plan_service import select_reference_purchase_items
+
+                ingredients = {
+                    ingredient
+                    for meal in source["meals"]
+                    if meal["meal_type"] in selected
+                    for dish in meal["dishes"]
+                    for ingredient in dish["ingredients"]
+                }
+                if source.get("product_matches"):
+                    items = [
+                        {
+                            **product,
+                            "ingredient_refs": [ref for ref in product.get("ingredient_refs", []) if ref in ingredients],
+                        }
+                        for product in display_reference_items[key]
+                        if any(ref in ingredients for ref in product.get("ingredient_refs", []))
+                    ]
+                else:
+                    items = select_reference_purchase_items(
+                        {**source, "purchase_items": display_reference_items[key]},
+                        sorted(selected),
+                    )
+                gaps = [gap for gap in source.get("purchase_gaps", []) if gap["ingredient"] in ingredients]
+                if not items and not gaps:
+                    continue
+                purchase_options.append(
+                    {
+                        "kind": "reference",
+                        "id": key[1],
+                        "meal_types": sorted(selected),
+                        "items": items,
+                        "ingredient_labels": {
+                            original: translated
+                            for item in meals
+                            if item["source"]["kind"] == key[0] and item["source"]["id"] == key[1]
+                            for dish in item["meal"]["dishes"]
+                            if dish.get("display_zh")
+                            for original, translated in zip(
+                                dish["ingredients"], dish["display_zh"]["ingredients"], strict=True
+                            )
+                        },
+                        "gaps": gaps,
+                        "quantity_notice": "请选择每个商品的购买规格，结算时实时核价和校验库存。"
+                        if source.get("product_matches")
+                        else "数量沿用原餐单的采购建议，可能包含其他餐次份量，请核对包装数量。"
+                        if selected != original
+                        else "请核对商品与包装数量。",
+                    }
+                )
+            if key[0] == "formal" and source_owners.get(key) == uid and len(selected) == 3 and selected == original:
+                purchase_options.append(
+                    {"kind": "formal", "id": key[1], "version": key[2], "meal_types": sorted(selected)}
+                )
+        if len(sources) == 1 and len(meals) == 3 and not needs_regeneration:
+            key, source = next(iter(sources.items()))
+            if key[0] == "formal" and source_owners.get(key) == uid:
+                formal = source
+        pending = await pending_request(session, row, viewer_uid=uid) if row else None
+        if pending and pending["status"] == "expired":
+            selection = pending["selection"]
+            if selection["family_id"] != family_id or selection["plan_date"] != day.isoformat():
+                raise HealthVisionError("daily_plan_request_invalid", "过期任务的家庭或日期不符", 409)
+            available = {meal["meal_type"] for meal in meals}
+            for kind in selection["meal_types"]:
+                if kind not in available and kind not in needs_regeneration:
+                    needs_regeneration.append(kind)
+                    regeneration_participants[kind] = selection["participant_ids"]
+            pending = None
+    result = {
         "roster": roster,
         "status": "ready" if meals else "needs_regeneration" if needs_regeneration else "absent",
         "id": row.id if row else None,
@@ -341,6 +428,9 @@ async def read_current_plan(uid, family_id, day, session=None):
         "needs_regeneration": needs_regeneration,
         "regeneration_participants": regeneration_participants,
     }
+    if meal_type is not None:
+        result["occupied_dishes"] = await _collect_occupied_dishes(session, row, refs, sources, target_meals)
+    return result
 
 
 def dish_swappable(dish, meal_type, plan, meal_item=None):

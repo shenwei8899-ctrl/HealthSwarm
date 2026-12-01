@@ -121,3 +121,19 @@ test('grid card shows swap button only when eligible candidates exist and hides 
  assert.doesNotMatch(await renderCard(makePlan('reference',[{dish_key:'d1',name:'丝瓜炒蛋',swappable:true}],{item:{purchase_ready:false}})),/换一换/)
  assert.doesNotMatch(await renderCard(makePlan('reference',[{dish_key:'d1',name:'丝瓜炒蛋',swappable:true}],{plan:{needs_regeneration:['lunch']}})),/换一换/)
 })
+
+test('newly prioritized meal starts immediately without waiting behind in-flight prefetch and respects backoff timers',async()=>{
+ const h=fixture()
+ try{
+  const first=h.client.prepare(plan,['dinner','breakfast']);await flush()
+  assert.equal(h.requests.length,1);assert.match(h.requests[0].options.path,/meal_type=dinner$/)
+  const second=h.client.prepare(plan,['breakfast','dinner']);await flush()
+  assert.equal(h.requests.length,2);assert.match(h.requests[1].options.path,/meal_type=breakfast$/)
+  h.requests[0].reject(Error('temporary error'));await flush()
+  // dinner is now on a backoff timer; re-running prepare must not immediately hammer dinner again
+  await h.client.prepare(plan,['dinner'])
+  assert.equal(h.requests.length,2)
+  h.resolve(1,'breakfast','rice');await Promise.all([first,second])
+  assert.equal(h.client.candidates(breakfast,breakfast.meal.dishes[0],plan).length,1)
+ }finally{h.client.clear()}
+})
