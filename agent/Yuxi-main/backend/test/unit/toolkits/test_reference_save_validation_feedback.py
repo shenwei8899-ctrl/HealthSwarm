@@ -735,6 +735,26 @@ def test_save_tool_schema_requires_each_dish_to_include_member_servings():
     assert unit["enum"] == ["克", "毫升", "个", "片", "瓣", "根"]
 
 
+@pytest.mark.parametrize("missing_field", ["target_dish_index", "member_ids"])
+def test_malformed_replacement_feedback_locates_the_missing_field(missing_field):
+    original = read_selection()
+    dish = original["meals"][0]["dishes"][0]
+    dish.pop("file_id")
+    dish.pop("chunk_id")
+    original["meals"] = original["meals"][:1]
+    replacement = {"target_dish_index": 0, "member_ids": [single_diner_serving()["members"][0]["member_id"]]}
+    replacement.pop(missing_field)
+    dish.update(recipe_option="r0123456789abcdef", replacement=replacement)
+    runtime = ToolRuntime({"messages": []}, SaveContext(), {}, lambda _: None, "test", None)
+    with pytest.raises(ValidationError) as error:
+        ReferencePlanToolInput.model_validate({"runtime": runtime, "read_selection": original})
+    feedback = json.loads(_reference_save_validation_error(error.value))
+    assert feedback["error_code"] == "reference_replacement_invalid"
+    assert feedback["issues"] == [{
+        "meal_index": 0, "dish_index": 0, "field": f"replacement.{missing_field}",
+    }]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("serving_first", [True, False])
 async def test_scoped_serving_and_translation_repairs_keep_each_others_changes(monkeypatch, serving_first):
@@ -826,3 +846,26 @@ def test_one_serving_patch_covers_invalid_grams_and_other_missing_dish_servings(
     ]
     fixed = reference_meal_selection_service.apply_reference_serving_correction(selected, patches, issues)
     assert [m["dishes"][0]["serving_suggestion"]["members"][0]["cooked_grams"] for m in fixed["meals"]] == [110] * 3
+
+
+@pytest.mark.parametrize("field,value", [("replaces_recipe_option", "bad-code"), ("alternative_for", ["bad-uuid"])])
+def test_malformed_legacy_replacement_is_scoped_to_the_reported_dish(field, value):
+    selected = read_selection()
+    for index, meal in enumerate(selected["meals"]):
+        dish = meal["dishes"][0]
+        dish.pop("file_id")
+        dish.pop("chunk_id")
+        dish["recipe_option"] = f"r{index:016x}"
+        dish["serving_suggestion"] = single_diner_serving()
+    selected["meals"][2]["dishes"][0][field] = value
+    runtime = ToolRuntime({"messages": []}, SaveContext(), {}, lambda _: None, "save", None)
+    with pytest.raises(ValidationError) as error:
+        ReferencePlanToolInput.model_validate({"runtime": runtime, "read_selection": selected})
+    feedback = json.loads(_reference_save_validation_error(error.value))
+    assert feedback["error_code"] == "reference_replacement_invalid" and feedback["retryable"]
+    assert feedback["issues"] == [{"meal_index": 2, "dish_index": 0, "field": "replacement"}]
+    fixed = reference_meal_selection_service.apply_reference_replacement_correction(
+        selected, [{"meal_index": 2, "dish_index": 0, "replacement": None}], feedback["issues"]
+    )
+    dish = fixed["meals"][2]["dishes"][0]
+    assert not dish[field] and dish["serving_suggestion"]["members"] == single_diner_serving()["members"]

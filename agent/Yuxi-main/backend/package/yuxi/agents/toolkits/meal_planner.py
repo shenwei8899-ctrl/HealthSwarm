@@ -18,9 +18,12 @@ from yuxi.services.reference_meal_plan_types import (
 )
 from yuxi.services.reference_serving import ReferenceServingError
 from yuxi.services.reference_meal_selection_service import (
+    ReferenceCommonOptionSelection,
     ReferenceOptionSelection,
     ReferenceOptionTranslationCorrection,
     ReferenceReadSelection,
+    ReferenceReplacementCorrection,
+    ReferenceReplacementError,
     ReferenceServingCorrection,
     ReferenceTranslationCorrection,
 )
@@ -95,14 +98,39 @@ class ReferencePlanToolInput(HealthReadInput):
     )
 
     serving_correction: list[ReferenceServingCorrection] | None = Field(default=None, min_length=1, max_length=30)
+    replacement_correction: SkipJsonSchema[list[ReferenceReplacementCorrection] | None] = Field(
+        default=None, min_length=1, max_length=30
+    )
 
     @model_validator(mode="after")
     def explicit_mode(self):
-        """首次选择、译文修正或份量修正只提交一种操作。"""
-        operations = (self.read_selection, self.translation_correction, self.serving_correction)
+        """首次选择或局部修正只提交一种操作。"""
+        operations = (
+            self.read_selection, self.translation_correction, self.serving_correction, self.replacement_correction
+        )
         if sum(value is not None for value in operations) != 1:
-            raise ValueError("首次选择、译文修正和份量修正须且只能提交一种")
+            raise ValueError("首次选择和局部修正须且只能提交一种")
         return self
+
+
+class ReferenceSingleSaveToolInput(ReferencePlanToolInput):
+    read_selection: ReferenceCommonOptionSelection | None = None
+
+
+class ReferenceMultiSaveToolInput(ReferencePlanToolInput):
+    read_selection: ReferenceOptionSelection | None = None
+
+
+class ReferenceReplacementClear(ReferenceReplacementCorrection):
+    replacement: None
+
+
+class ReferenceReplacementClearToolInput(HealthReadInput):
+    replacement_correction: list[ReferenceReplacementClear] = Field(min_length=1, max_length=30)
+
+
+class ReferenceReplacementRepairToolInput(HealthReadInput):
+    replacement_correction: list[ReferenceReplacementCorrection] = Field(min_length=1, max_length=30)
 
 
 @tool(category="health", display_name="日常参考餐单上下文", args_schema=HealthReadInput)
@@ -174,10 +202,12 @@ async def save_reference_meal_plan(
     read_selection: dict | None = None,
     translation_correction: list | None = None,
     serving_correction: list | None = None,
+    replacement_correction: list | None = None,
 ) -> dict | ToolMessage:
     """用 recipe_option 选择本轮已打开的原谱，服务端核对回执并保存。"""
     from yuxi.services.reference_meal_plan_service import save_reference_plan
     from yuxi.services.reference_meal_selection_service import (
+        apply_reference_replacement_correction,
         apply_reference_serving_correction,
         apply_reference_translation_correction,
         assemble_reference_selection,
@@ -185,6 +215,7 @@ async def save_reference_meal_plan(
 
     translation_failure = None
     serving_failure = None
+    replacement_failure = None
     try:
         messages = runtime.state.get("messages", [])
         translation_failure = reference_save_failure_index(
@@ -196,8 +227,29 @@ async def save_reference_meal_plan(
         serving_failure = reference_save_failure_index(
             messages, runtime.context.request_id, error_code="reference_amounts_invalid"
         )
+        replacement_failure = reference_save_failure_index(
+            messages, runtime.context.request_id, error_code="reference_replacement_invalid"
+        )
         active_failure = reference_save_failure_index(messages, runtime.context.request_id)
-        if serving_correction is not None or (serving_failure is not None and active_failure == serving_failure):
+        if replacement_correction is not None or (
+            replacement_failure is not None and active_failure == replacement_failure
+        ):
+            if replacement_failure is None or active_failure != replacement_failure or replacement_correction is None:
+                raise HealthVisionError("reference_save_correction_exhausted", "本轮只能修正指定菜品的替代关系", 422)
+            try:
+                original = reference_correction_source(
+                    messages, replacement_failure, runtime.context.request_id, "reference_save_correction_exhausted"
+                )
+                issues = json.loads(messages[replacement_failure].content)["issues"]
+                corrected = apply_reference_replacement_correction(original, replacement_correction, issues)
+            except (ValueError, KeyError, IndexError, TypeError) as error:
+                raise HealthVisionError(
+                    "reference_save_correction_exhausted", "餐单替代关系修正未通过，请重新安排", 422
+                ) from error
+            draft = await assemble_reference_selection(
+                runtime.context, corrected, allow_purchase_fallback=purchase_failure is not None,
+            )
+        elif serving_correction is not None or (serving_failure is not None and active_failure == serving_failure):
             if serving_failure is None or active_failure != serving_failure or serving_correction is None:
                 raise HealthVisionError("reference_save_correction_exhausted", "本轮只能修正指定菜品的份量", 422)
             try:
@@ -240,6 +292,10 @@ async def save_reference_meal_plan(
             raise HealthVisionError("reference_selection_required", "只能提交本轮已读原谱选择", 422)
         return await save_reference_plan(runtime.context, draft)
     except HealthVisionError as error:
+        if replacement_failure is not None and error.code == "reference_replacement_invalid":
+            raise HealthVisionError(
+                "reference_save_correction_exhausted", "餐单替代关系修正未通过，请重新安排", 422
+            ) from error
         if serving_failure is not None and error.code == "reference_amounts_invalid":
             raise HealthVisionError(
                 "reference_save_correction_exhausted", "餐单份量修正未通过，请重新安排", 422
@@ -264,6 +320,7 @@ async def save_reference_meal_plan(
                 "reference_meal_incomplete",
                 "reference_ingredient_mismatch",
                 "reference_amounts_invalid",
+                "reference_replacement_invalid",
                 "recipe_translation_missing",
                 "recipe_translation_invalid",
             }
@@ -318,7 +375,11 @@ async def save_reference_meal_plan(
                     "request_id": runtime.context.request_id,
                     "message": error.message,
                     "retryable": True,
-                    **({"issues": error.issues} if isinstance(error, ReferenceServingError) else {}),
+                    **(
+                        {"issues": error.issues}
+                        if isinstance(error, (ReferenceServingError, ReferenceReplacementError))
+                        else {}
+                    ),
                 },
                 ensure_ascii=False,
             ),
@@ -328,6 +389,7 @@ async def save_reference_meal_plan(
 def reference_correction_source(messages, failure_index, request_id, code):
     """按同轮工具回执重放已提交的局部修正，恢复下一次修正的原稿。"""
     from yuxi.services.reference_meal_selection_service import (
+        apply_reference_replacement_correction,
         apply_reference_serving_correction,
         apply_reference_translation_correction,
     )
@@ -357,6 +419,8 @@ def reference_correction_source(messages, failure_index, request_id, code):
             for kind, patch, feedback in reversed(corrections):
                 if kind == "serving":
                     selected = apply_reference_serving_correction(selected, patch, feedback["issues"])
+                elif kind == "replacement":
+                    selected = apply_reference_replacement_correction(selected, patch, feedback["issues"])
                 else:
                     selected = apply_reference_translation_correction(selected, patch)
             return selected
@@ -366,7 +430,7 @@ def reference_correction_source(messages, failure_index, request_id, code):
             break
         feedback = json.loads(messages[failure_index].content)
         kind = reference_save_error_group(feedback["error_code"])
-        if kind not in {"serving", "translation"} or not (patch := args.get(f"{kind}_correction")):
+        if kind not in {"serving", "translation", "replacement"} or not (patch := args.get(f"{kind}_correction")):
             break
         corrections.append((kind, patch, feedback))
     raise HealthVisionError(code, "首次餐单选择无法核对", 422)
@@ -456,12 +520,16 @@ def _reference_save_failure_index(messages, request_id, *, include_validation, e
                     "reference_ingredient_mismatch",
                     "reference_recipe_option_invalid",
                     "reference_amounts_invalid",
+                    "reference_replacement_invalid",
                     "recipe_translation_missing",
                     "recipe_translation_invalid",
                 }
                 and payload.get("retryable") is True
                 and payload.get("request_id", request_id) == request_id
-                and (payload["error_code"] != "reference_amounts_invalid" or bool(payload.get("issues")))
+                and (
+                    payload["error_code"] not in {"reference_amounts_invalid", "reference_replacement_invalid"}
+                    or bool(payload.get("issues"))
+                )
             ):
                 failures.append((index, reference_save_error_group(payload["error_code"])))
     if error_code is not None:
@@ -489,6 +557,8 @@ def reference_save_error_group(code):
         return "recipe_option"
     if code == "reference_amounts_invalid":
         return "serving"
+    if code == "reference_replacement_invalid":
+        return "replacement"
     if code in {"recipe_translation_missing", "recipe_translation_invalid"}:
         return "translation"
     return "purchase"
@@ -529,6 +599,13 @@ def _reference_save_validation_error(error: ValidationError) -> str:
         for item in details
     ):
         payload["failure_kind"] = "meal_level_cooking_minutes"
+    elif issues := reference_replacement_validation_issues(details):
+        payload = {
+            "error_code": "reference_replacement_invalid",
+            "message": "请仅修正指定菜位的替代关系",
+            "retryable": True,
+            "issues": issues,
+        }
     elif issues := reference_serving_validation_issues(details):
         payload = {
             "error_code": "reference_amounts_invalid",
@@ -571,6 +648,35 @@ def _reference_save_validation_error(error: ValidationError) -> str:
                     "按issues中的字段路径修正；extra_decision_paths是多余的采购决定，应删除；不得删除原谱食材。"
                 )
     return json.dumps(payload, ensure_ascii=False)
+
+
+def reference_replacement_validation_issues(details):
+    """仅定位独立的替代参数错误，不回显模型输入。"""
+    branches = {}
+    for item in details:
+        location = item["loc"]
+        if len(location) < 2 or location[0] != "read_selection":
+            return []
+        path = location[2:]
+        branches.setdefault(location[1], []).append(path)
+    for locations in branches.values():
+        if all(
+            len(loc) >= 5 and loc[0] == "meals" and isinstance(loc[1], int)
+            and loc[2] == "dishes" and isinstance(loc[3], int)
+            and loc[4] in {"replacement", "alternative_for", "replaces_recipe_option", "replaces_file_id"}
+            for loc in locations
+        ):
+            positions = {
+                (loc[1], loc[3], f"replacement.{loc[5]}")
+                if loc[4] == "replacement" and len(loc) > 5 and loc[5] in {"target_dish_index", "member_ids"}
+                else (loc[1], loc[3], "replacement")
+                for loc in locations if loc[4:] != ("replacement", "none")
+            }
+            return [
+                {"meal_index": meal, "dish_index": dish, "field": field}
+                for meal, dish, field in sorted(positions)
+            ]
+    return []
 
 
 def reference_serving_validation_issues(details):

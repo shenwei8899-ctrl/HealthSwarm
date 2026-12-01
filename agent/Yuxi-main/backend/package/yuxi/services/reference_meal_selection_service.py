@@ -15,7 +15,6 @@ from yuxi.services.reference_meal_composition import (
     validate_reference_dish,
 )
 from yuxi.services.reference_meal_plan_types import (
-    ReferenceDishAssignment,
     ReferencePlanDraft,
     ReferenceMemberServing,
     ReferenceServingInput,
@@ -23,7 +22,14 @@ from yuxi.services.reference_meal_plan_types import (
 )
 
 
-class ReferenceReadDish(ReferenceDishAssignment):
+class ReferenceReplacement(HealthDTO):
+    """只用本餐菜位标识替代目标，目标和成员一起提交。"""
+
+    target_dish_index: int = Field(ge=0, lt=MAX_REFERENCE_DISHES, strict=True)
+    member_ids: list[UUID] = Field(min_length=1, max_length=19)
+
+
+class ReferenceReadDish(HealthDTO):
     """只选择本轮已打开的原谱，可另给中文展示和制作估时。"""
 
     # 缺项稿可解析以便收集所有待修正菜位，工具声明和保存校验仍要求份量。
@@ -31,6 +37,9 @@ class ReferenceReadDish(ReferenceDishAssignment):
 
     file_id: str = Field(min_length=1, max_length=64)
     chunk_id: str = Field(min_length=1, max_length=128)
+    alternative_for: list[UUID] = Field(default_factory=list, max_length=20)
+    replaces_file_id: str | None = Field(default=None, min_length=1, max_length=64)
+    replacement: SkipJsonSchema[ReferenceReplacement | None] = None
     display_zh: RecipeChineseDisplay | None = None
     cooking_minutes: int | None = Field(default=None, ge=1, le=1440, strict=True)
     serving_suggestion: ReferenceServingInput | SkipJsonSchema[None] = Field(
@@ -97,8 +106,8 @@ class ReferenceTranslationCorrection(HealthDTO):
     display_zh: RecipeChineseDisplay
 
 
-class ReferenceOptionDish(HealthDTO):
-    """用本次读取回执的选项标识菜谱及被替代的共用菜。"""
+class ReferenceCommonOptionDish(HealthDTO):
+    """用本次读取回执选择一道普通菜。"""
 
     model_config = ConfigDict(json_schema_extra={"required": ["recipe_option", "serving_suggestion"]})
 
@@ -108,8 +117,20 @@ class ReferenceOptionDish(HealthDTO):
     serving_suggestion: ReferenceServingInput | SkipJsonSchema[None] = Field(
         default=None, description="每道菜必填实际就餐者的熟食克数。整菜数字备菜量选填，原谱勺量留在原文。"
     )
-    alternative_for: list[UUID] = Field(default_factory=list, max_length=20)
-    replaces_recipe_option: str | None = Field(default=None, pattern=r"^r[0-9a-f]{16}$")
+
+
+class ReferenceOptionDish(ReferenceCommonOptionDish):
+    """多人餐可附本餐替代关系，兼容仍在运行的旧调用。"""
+
+    replacement: ReferenceReplacement | None = None
+    alternative_for: SkipJsonSchema[list[UUID]] = Field(default_factory=list, max_length=20)
+    replaces_recipe_option: SkipJsonSchema[str | None] = Field(default=None, pattern=r"^r[0-9a-f]{16}$")
+
+
+class ReferenceCommonOptionMeal(ReferenceReadMeal):
+    """单人餐只提交普通菜。"""
+
+    dishes: list[ReferenceCommonOptionDish] = Field(min_length=1, max_length=MAX_REFERENCE_DISHES)
 
 
 class ReferenceOptionMeal(ReferenceReadMeal):
@@ -122,6 +143,12 @@ class ReferenceOptionSelection(ReferenceReadSelection):
     """模型保存契约只接受菜谱选项。"""
 
     meals: list[ReferenceOptionMeal] = Field(min_length=1, max_length=3)
+
+
+class ReferenceCommonOptionSelection(ReferenceOptionSelection):
+    """单人任务的模型工具参数不暴露替代菜。"""
+
+    meals: list[ReferenceCommonOptionMeal] = Field(min_length=1, max_length=3)
 
 
 class ReferenceOptionTranslationCorrection(HealthDTO):
@@ -150,6 +177,39 @@ class ReferenceServingCorrection(HealthDTO):
     meal_index: int = Field(ge=0, le=2, strict=True)
     dish_index: int = Field(ge=0, lt=MAX_REFERENCE_DISHES, strict=True)
     serving_suggestion: ReferenceServingPatch
+
+
+class ReferenceReplacementCorrection(HealthDTO):
+    """只修正回执列出的菜位，null 表示移除替代关系。"""
+
+    meal_index: int = Field(ge=0, le=2, strict=True)
+    dish_index: int = Field(ge=0, lt=MAX_REFERENCE_DISHES, strict=True)
+    replacement: ReferenceReplacement | None
+
+
+class ReferenceReplacementError(HealthVisionError):
+    """只反馈当前原稿的菜位、字段和校验原因。"""
+
+    def __init__(self, issues):
+        super().__init__("reference_replacement_invalid", "本餐替代关系需要修正", 422)
+        self.issues = issues
+
+
+def apply_reference_replacement_correction(original, corrections, issues) -> dict:
+    """按同轮回执替换报错关系，保留餐次、菜谱和份量原稿。"""
+    selected = deepcopy(original)
+    patches = [ReferenceReplacementCorrection.model_validate(item) for item in corrections]
+    targets = {(item.meal_index, item.dish_index) for item in patches}
+    expected = {(issue["meal_index"], issue["dish_index"]) for issue in issues}
+    if not targets or len(patches) != len(targets) or targets != expected:
+        raise ValueError("必须且只能修正本轮报错的替代菜位")
+    for item in patches:
+        dish = selected["meals"][item.meal_index]["dishes"][item.dish_index]
+        for field in ("alternative_for", "replaces_recipe_option", "replaces_file_id", "replacement"):
+            dish.pop(field, None)
+        if item.replacement is not None:
+            dish["replacement"] = item.replacement.model_dump(mode="json")
+    return _read_selection.validate_python(selected).model_dump(mode="json")
 
 
 def serving_correction_issues(original, issues):
@@ -255,8 +315,7 @@ async def assemble_reference_selection(context, payload, *, allow_purchase_fallb
         if {meal.meal_type for meal in selected.meals} != set(current["selection"]["meal_types"]):
             raise HealthVisionError("reference_meals_mismatch", "餐次须与用户明确选择一致", 422)
         receipts = await tool_payloads(session, run, "read_reference_recipe")
-        if isinstance(selected, ReferenceOptionSelection):
-            selected = _resolve_recipe_options(selected, receipts)
+        selected = _resolve_reference_choices(selected, receipts, current["selection"]["participant_ids"])
         opened = {(item["file_id"], item["chunk_id"]): item for item in receipts}
         reads = await tool_payloads(session, run, "find_reference_products")
         seen = {str(sku["sku_id"]): sku for read in reads for sku in read.get("catalog", [])}
@@ -349,22 +408,21 @@ async def assemble_reference_selection(context, payload, *, allow_purchase_fallb
         )
 
 
-def _resolve_recipe_options(selected, receipts) -> ReferenceReadSelection:
-    """从当前运行的已读回执恢复原始来源编号。"""
-    opened = {item["recipe_option"]: item for item in receipts if "recipe_option" in item}
+def _resolve_reference_choices(selected, receipts, participant_ids) -> ReferenceReadSelection:
+    """把本餐菜位和已读回执装配为既有餐单格式。"""
+    by_option = isinstance(selected, ReferenceOptionSelection)
     payload = selected.model_dump(mode="json")
+    _resolve_replacements(payload["meals"], set(map(str, participant_ids)), by_option)
+    if not by_option:
+        return ReferenceReadSelection.model_validate(payload)
+    opened = {item["recipe_option"]: item for item in receipts if "recipe_option" in item}
     for meal in payload["meals"]:
-        shared_options = {dish["recipe_option"] for dish in meal["dishes"] if not dish["alternative_for"]}
         for dish in meal["dishes"]:
             option = dish.pop("recipe_option")
             replaces = dish.pop("replaces_recipe_option")
-            if option not in opened:
+            if option not in opened or (replaces is not None and replaces not in opened):
                 raise HealthVisionError(
                     "reference_recipe_option_invalid", "请选择本轮已打开原谱回执中的 recipe_option", 422
-                )
-            if replaces is not None and (replaces not in shared_options or replaces not in opened):
-                raise HealthVisionError(
-                    "reference_recipe_option_invalid", "替代菜须引用本餐已选共用菜的 recipe_option", 422
                 )
             receipt = opened[option]
             dish.update(
@@ -373,6 +431,63 @@ def _resolve_recipe_options(selected, receipts) -> ReferenceReadSelection:
                 replaces_file_id=opened[replaces]["file_id"] if replaces is not None else None,
             )
     return ReferenceReadSelection.model_validate(payload)
+
+
+def _resolve_replacements(meals, diners, by_option):
+    """在装配原谱前核对替代菜的本餐菜位和成员。"""
+    id_field, target_field = (
+        ("recipe_option", "replaces_recipe_option") if by_option else ("file_id", "replaces_file_id")
+    )
+    issues = {}
+    for meal_index, meal in enumerate(meals):
+        dishes = meal["dishes"]
+        common = {
+            i: dish[id_field] for i, dish in enumerate(dishes)
+            if not (dish.get("replacement") or dish.get("alternative_for") or dish.get(target_field))
+        }
+        assignments = {}
+        for dish_index, dish in enumerate(dishes):
+            replacement = dish.pop("replacement", None)
+            legacy_target = dish.pop(target_field, None)
+            members = dish.pop("alternative_for", [])
+            if not (replacement or legacy_target or members):
+                dish.update(alternative_for=[], **{target_field: None})
+                continue
+            position = meal_index, dish_index
+            if len(diners) < 2:
+                issues[position] = ("replacement", "本餐只有一位就餐者，请移除替代关系")
+                continue
+            if replacement and (legacy_target or members):
+                issues[position] = ("replacement", "新旧替代关系不能混用")
+                continue
+            if replacement:
+                target = replacement["target_dish_index"]
+                members = replacement["member_ids"]
+            else:
+                matches = [index for index, value in common.items() if value == legacy_target]
+                target = matches[0] if len(matches) == 1 else None
+            if target not in common:
+                issues[position] = ("replacement.target_dish_index", "请选择本餐的一道共用菜")
+                continue
+            member_ids = set(members)
+            if not member_ids or not member_ids < diners or len(member_ids) != len(members):
+                issues[position] = ("replacement.member_ids", "请选择本餐部分就餐者，成员不能重复")
+                continue
+            assigned = assignments.setdefault(target, {})
+            if assigned.keys() & member_ids:
+                issues[position] = ("replacement.member_ids", "同一成员的同一道共用菜只能替代一次")
+                continue
+            assigned.update(dict.fromkeys(members, dish_index))
+            dish.update(alternative_for=members, **{target_field: common[target]})
+        for assigned in assignments.values():
+            if assigned.keys() == diners:
+                for dish_index in set(assigned.values()):
+                    issues[meal_index, dish_index] = ("replacement.member_ids", "共用菜须保留至少一位就餐者")
+    if issues:
+        raise ReferenceReplacementError([
+            {"meal_index": mi, "dish_index": di, "field": field, "message": message}
+            for (mi, di), (field, message) in sorted(issues.items())
+        ])
 
 
 def _product_choices(meals, selections, seen, *, issued_candidates=None, allow_purchase_fallback=False):
