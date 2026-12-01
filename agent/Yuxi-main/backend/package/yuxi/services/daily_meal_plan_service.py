@@ -343,6 +343,20 @@ async def read_current_plan(uid, family_id, day, session=None):
     }
 
 
+def dish_swappable(dish, meal_type, plan, meal_item=None):
+    """公开单菜可换菜标记，不泄露服务端内部来源回执。"""
+    if meal_type in (plan.get("needs_regeneration") or []):
+        return False
+    if meal_item and meal_item.get("purchase_ready") is False:
+        return False
+    policy = (plan.get("roster") or {}).get(meal_type) or {}
+    if policy.get("execution_locked") or policy.get("status") in {"pending", "failed"}:
+        return False
+    origin = dish.get("origin") or {}
+    anchor = origin.get("anchor") if (origin.get("source") or {}).get("kind") == "replacement" else origin
+    return (anchor.get("source") or {}).get("kind") == "reference"
+
+
 def daily_plan_response(plan):
     """只返回页面所需的来源标识，保留服务端内部的原始回执。"""
     meals = []
@@ -350,7 +364,10 @@ def daily_plan_response(plan):
         ref = {key: value for key, value in item["source"].items() if key in {"kind", "id", "version"}}
         meal = {key: value for key, value in item["meal"].items() if key != "dishes"}
         meal["dishes"] = [
-            {key: value for key, value in dish.items() if key not in {"origin", "recipe_image_key"}}
+            {
+                **{key: value for key, value in dish.items() if key not in {"origin", "recipe_image_key"}},
+                "swappable": dish_swappable(dish, item["meal_type"], plan, item),
+            }
             for dish in item["meal"]["dishes"]
         ]
         meals.append({**item, "source": ref, "meal": meal})
