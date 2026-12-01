@@ -391,7 +391,13 @@ class FamilyService:
             if payload.is_active and member.subject_uid and await self.repo.active_membership(member.subject_uid):
                 raise HTTPException(409, "该账号已加入其他家庭")
             action = "member.restore" if payload.is_active else "member.deactivate" if is_owner else "member.leave"
+            previous_diners = (family.settings or {}).get("default_diners", [])
             await self.set_membership_status(family, member, payload.is_active, action)
+            if action == "member.deactivate":
+                from yuxi.services.meal_roster_service import schedule_default_roster
+
+                await schedule_default_roster(self.db, self.uid, family, previous_diners, removed_member_id=mid)
+        tasks = self.db.info.pop("meal_roster_tasks", [])
         result = member_view(family, member, self.uid)
         try:
             await self.db.commit()
@@ -400,6 +406,11 @@ class FamilyService:
             if "uq_active_family_subject" not in str(error.orig):
                 raise
             raise HTTPException(409, "该账号已加入其他家庭") from None
+        if tasks:
+            from yuxi.services.task_service import tasker
+
+            for task in tasks:
+                await tasker.publish(task)
         return result
 
     async def set_membership_status(self, family, member, active, action):

@@ -101,45 +101,94 @@ async function openHistory(id = '') {
 </script>
 <template>
   <view class="stage-screen">
-    <AppNavBar title="饮食目标与行动"><template #left><button class="stage-back" aria-label="返回" @click="uni.navigateBack()">‹</button></template></AppNavBar>
-    <view v-if="!value && state.busy" class="stage-empty"><text>正在读取目标与行动…</text></view>
-    <view v-if="!value && state.error" class="stage-error" role="alert"><text>{{state.error}}</text><button :disabled="state.busy" @click="retry">重新读取</button></view>
+    <view class="stage-hero-wrap">
+      <AppNavBar title="饮食目标与行动"><template #left><button class="stage-back" aria-label="返回" @click="uni.navigateBack()">‹</button></template></AppNavBar>
+      <view v-if="!value && state.busy" class="stage-empty"><text>正在读取目标与行动…</text></view>
+      <view v-if="!value && state.error" class="stage-error" role="alert"><text>{{state.error}}</text><button :disabled="state.busy" @click="retry">重新读取</button></view>
 
-    <template v-if="value">
-      <view class="stage-heading">
-        <view class="stage-person"><text class="stage-avatar">{{value.is_self?'我':value.name?.slice(0,1)||'家'}}</text><text>{{memberLabel}}</text></view>
-        <view class="stage-row"><text class="stage-title">{{stage?'把目标放进每一周':'接下来三个月，\n从一个小目标开始。'}}</text><text v-if="stage&&!completed" class="stage-day">第 <text>{{elapsed}}</text> 天</text></view>
-        <template v-if="!stage"><text class="stage-caption">不急着改变所有习惯。先找一两个你愿意坚持的方向。</text><text class="stage-duration">从今天开始，约三个月后一起回顾</text></template>
-      </view>
-      <view v-if="state.error" class="stage-error" role="alert"><text>{{state.error}}</text><button v-if="state.pending" :disabled="state.busy" @click="retry">恢复上次提交</button><button v-else :disabled="state.busy" @click="retry">{{state.recovery==='job'?'继续读取进度':'重新读取'}}</button></view>
-      <view v-else-if="state.pending&&!state.busy" class="stage-notice"><text>暂时未收到上次提交的结果，恢复后即可继续。</text><button @click="retry">恢复提交结果</button></view>
-      <view v-if="state.notice" class="stage-notice"><text>{{state.notice}}</text><button :disabled="state.busy" @click="retry">刷新页面</button></view>
+      <template v-if="value">
+        <view class="stage-heading">
+          <view class="stage-person"><text class="stage-avatar">{{value.is_self?'我':value.name?.slice(0,1)||'家'}}</text><text class="stage-member-label">{{memberLabel}}</text></view>
+          <view class="stage-row stage-title-row">
+            <text class="stage-title">{{stage?'把目标放进每一周':'接下来三个月，\n从一个小目标开始。'}}</text>
+            <view v-if="stage&&!completed" class="stage-day"><text class="stage-day-dot"></text><text>第 {{elapsed}} 天</text></view>
+          </view>
+          <template v-if="!stage"><text class="stage-caption">不急着改变所有习惯。先找一两个你愿意坚持的方向。</text><text class="stage-duration">从今天开始，约三个月后一起回顾</text></template>
+        </view>
+        <view v-if="state.error" class="stage-error" role="alert"><text>{{state.error}}</text><button v-if="state.pending" :disabled="state.busy" @click="retry">恢复上次提交</button><button v-else :disabled="state.busy" @click="retry">{{state.recovery==='job'?'继续读取进度':'重新读取'}}</button></view>
+        <view v-else-if="state.pending&&!state.busy" class="stage-notice"><text>暂时未收到上次提交的结果，恢复后即可继续。</text><button @click="retry">恢复提交结果</button></view>
+        <view v-if="state.notice" class="stage-notice"><text>{{state.notice}}</text><button :disabled="state.busy" @click="retry">刷新页面</button></view>
+
+        <view v-if="stage" class="stage-target">
+          <view class="stage-row stage-target-head">
+            <text class="stage-label">{{stage.status==='completed'?'已结束阶段':completed?'本阶段已到复盘时间':'本阶段目标'}}</text>
+            <button v-if="!readonly && !completed" class="stage-link" :disabled="state.busy" @click="begin(false)">调整 ›</button>
+          </view>
+          <view class="stage-goals">
+            <view v-for="(goal,i) in stage.goals" :key="i" class="stage-goal-pill" :class="'goal-tone-'+(i%3)">
+              <text class="stage-goal-dot"></text>
+              <text class="stage-goal-text">{{goal}}</text>
+            </view>
+          </view>
+          <view class="stage-dates"><text>{{displayDay(stage.starts_on)}} — {{displayDay(stage.review_on)}} · 复盘</text><text>约三个月</text></view>
+        </view>
+      </template>
+    </view>
+
+    <view v-if="value" class="stage-sheet-body">
+      <view class="stage-sheet-handle"></view>
+
       <view v-if="!stage" class="stage-start">
         <DietStageGoalForm v-model:selected="selected" v-model:note="custom" :options="goalOptions" :disabled="state.busy||readonly||!!state.pending||state.refreshRequired"/>
         <view v-if="state.job?.kind==='draft'&&['failed','stale'].includes(state.job.status)" class="stage-error">{{state.job.error}}</view>
         <view class="stage-start-footer"><button class="stage-primary" :disabled="state.busy||readonly||!!state.pending||state.refreshRequired||state.recovery==='job'||(state.job?.status==='pending'||state.recovery==='job')" @click="generate('draft')">{{state.busy?'正在提交…':(state.job?.status==='pending'||state.recovery==='job')?'正在整理建议…':'生成我的目标与行动'}}</button><text class="stage-caption">AI 帮你整理建议，由你确认开始</text></view>
       </view>
-      <view v-if="stage" class="stage-card stage-target">
-        <view class="stage-row"><text class="stage-label">{{stage.status==='completed'?'已结束阶段':completed?'本阶段已到复盘时间':'本阶段目标'}}</text><button v-if="!readonly && !completed" class="stage-link" :disabled="state.busy" @click="begin(false)">调整</button></view>
-        <text v-for="(goal,i) in stage.goals" :key="i" class="stage-goal">{{goal}}</text>
-        <view class="stage-dates"><text>{{displayDay(stage.starts_on)}} — {{displayDay(stage.review_on)}} · 复盘</text><text>约三个月</text></view>
-      </view>
 
       <template v-if="stage">
-        <view class="stage-row stage-section-heading"><text class="stage-block-title">{{completed?'行动记录':'本周行动'}}</text><button v-if="week && !readonly && !completed" class="stage-link" :disabled="state.busy" @click="changeWeek">调整清单</button></view>
-        <view v-if="week" class="stage-card stage-checklist">
-          <view class="stage-row stage-week-meta"><text>{{displayDay(week.starts_on)}} — {{stageWeekEnd(week.ends_on)}}</text><text>完成 {{week.completed}} / {{week.total}}</text></view>
-          <view class="stage-progress"><view :style="{width:week.total ? (week.completed / week.total * 100)+'%' : '0%'}"/></view>
-          <view v-for="action in week.actions" :key="action.id" class="stage-action" :class="{'is-done':action.count>=action.target}">
-            <button class="stage-check" :disabled="state.busy || readonly || completed" :aria-label="(action.count>=action.target?'撤销完成：':'完成：')+action.title" @click="count(action,0,true)">{{action.count>=action.target?'✓':''}}</button>
-            <view class="stage-action-copy"><text class="stage-action-title">{{action.title}}</text><view v-if="action.target>1" class="stage-counter"><text>已完成 {{action.count}} / {{action.target}} 次</text><button :disabled="state.busy || readonly || completed || action.count===0" aria-label="撤销一次" @click="count(action,-1)">−</button><button :disabled="state.busy || readonly || completed || action.count>=action.target" aria-label="记一次" @click="count(action,1)">＋</button></view></view>
+        <view class="stage-row stage-sheet-head">
+          <view class="stage-score-wrap">
+            <text v-if="week" class="stage-score-num">{{week.completed}} / {{week.total}}</text>
+            <text class="stage-block-title">{{completed?'行动记录':(week && week.total && week.completed>=week.total?'本周行动已完成':'本周行动')}}</text>
           </view>
-          <text class="stage-caption stage-small">完成后轻点划掉，也可以再次点击撤销。</text>
+          <button v-if="week && !readonly && !completed" class="stage-edit-pill" :disabled="state.busy" @click="changeWeek">调整清单</button>
         </view>
-        <view v-else-if="!completed" class="stage-card"><text class="stage-caption">正在接续新一周的行动安排。</text><button v-if="!readonly" class="stage-secondary" :disabled="state.busy || state.refreshRequired || (state.job?.status==='pending'||state.recovery==='job')" @click="generate('week')">准备本周行动</button></view>
-        <view v-else class="stage-card"><text class="stage-caption">本阶段已结束，可展开下方历史清单回顾。</text></view>
-        <view class="stage-card stage-review">
-          <button class="stage-review-toggle" :aria-expanded="reviewOpen" @click="reviewOpen=!reviewOpen"><view><text class="stage-block-title">阶段复盘</text><text class="stage-caption">AI 整理这段时间的变化与下一步建议</text></view><text>{{reviewOpen?'−':'＋'}}</text></button>
+
+        <view v-if="week" class="stage-checklist">
+          <view class="stage-week-box">
+            <view class="stage-row stage-week-meta">
+              <text>{{displayDay(week.starts_on)}} — {{stageWeekEnd(week.ends_on)}}</text>
+              <text class="stage-week-count">完成 {{week.completed}} / {{week.total}}</text>
+            </view>
+            <view class="stage-progress"><view :style="{width:week.total ? (week.completed / week.total * 100)+'%' : '0%'}"/></view>
+          </view>
+
+          <view class="stage-actions-list">
+            <view v-for="action in week.actions" :key="action.id" class="stage-action" :class="{'is-done':action.count>=action.target}">
+              <button class="stage-check" :disabled="state.busy || readonly || completed" :aria-label="(action.count>=action.target?'撤销完成：':'完成：')+action.title" @click="count(action,0,true)">{{action.count>=action.target?'✓':''}}</button>
+              <view class="stage-action-copy">
+                <text class="stage-action-title">{{action.title}}</text>
+                <view v-if="action.target>1" class="stage-action-meta">
+                  <text>已完成 <text class="stage-meta-strong">{{action.count}} / {{action.target}}</text> 次</text>
+                  <view v-if="action.count<action.target" class="stage-mini-bar"><view :style="{width:Math.min(100, (action.count / action.target * 100))+'%'}"/></view>
+                </view>
+                <view v-else-if="action.count>=action.target" class="stage-action-meta">
+                  <text class="stage-meta-strong">已完成</text>
+                </view>
+              </view>
+              <view v-if="action.target>1" class="stage-stepper">
+                <button class="stepper-btn" :disabled="state.busy || readonly || completed || action.count===0" aria-label="撤销一次" @click="count(action,-1)">−</button>
+                <text class="stepper-val">{{action.count}}</text>
+                <button class="stepper-btn" :class="{'is-plus-active': !(state.busy || readonly || completed || action.count>=action.target)}" :disabled="state.busy || readonly || completed || action.count>=action.target" aria-label="记一次" @click="count(action,1)">＋</button>
+              </view>
+            </view>
+          </view>
+          <text class="stage-caption stage-small">完成后轻点勾选，也可以再次点击撤销。</text>
+        </view>
+        <view v-else-if="!completed" class="stage-soft-card"><text class="stage-caption">正在接续新一周的行动安排。</text><button v-if="!readonly" class="stage-secondary" :disabled="state.busy || state.refreshRequired || (state.job?.status==='pending'||state.recovery==='job')" @click="generate('week')">准备本周行动</button></view>
+        <view v-else class="stage-soft-card"><text class="stage-caption">本阶段已结束，可展开下方历史清单回顾。</text></view>
+
+        <view class="stage-soft-card stage-review">
+          <button class="stage-review-toggle" :aria-expanded="reviewOpen" @click="reviewOpen=!reviewOpen"><view><text class="stage-block-title">阶段复盘</text><text class="stage-caption">AI 整理这段时间的变化与下一步建议</text></view><text class="stage-review-sign">{{reviewOpen?'−':'＋'}}</text></button>
           <view v-if="reviewOpen" class="stage-review-body">
             <template v-if="state.job?.kind==='review' && state.job?.status==='ready'">
               <text class="stage-label">总结截至 {{state.job.as_of}}</text><text class="stage-review-text">{{state.job.result.summary}}</text>
@@ -153,23 +202,72 @@ async function openHistory(id = '') {
             <button v-if="completed && stage.status==='active' && state.job?.kind==='review' && state.job?.status==='ready'" class="stage-primary" :disabled="state.busy || readonly" @click="begin(true)">确认复盘，制定下一阶段目标</button>
           </view>
         </view>
+
         <view v-if="value.weeks.length>1 || completed" class="stage-history"><button class="stage-link" :aria-expanded="historyOpen" @click="historyOpen=!historyOpen">历周行动 {{historyOpen?'−':'＋'}}</button><template v-if="historyOpen"><view v-for="item in value.weeks" :key="item.id" class="stage-old-week"><text>{{item.starts_on}} · 完成 {{item.completed}} / {{item.total}}</text><text v-for="action in item.actions" :key="action.id" :class="{'old-done':action.count>=action.target}">{{action.count>=action.target?'✓':'○'}} {{action.title}} {{action.target>1? action.count+'/'+action.target+'次':''}}</text></view></template></view>
       </template>
+
       <view v-if="value.history.length>1" class="stage-history"><text class="stage-label">历次阶段</text><button v-for="item in value.history" :key="item.id" class="stage-history-button" :disabled="state.busy" @click="openHistory(item.id)">{{item.starts_on}} · {{item.goals.join('、')}} ›</button><button class="stage-link" :disabled="state.busy" @click="openHistory()">返回当前阶段</button></view>
-    </template>
+    </view>
+
     <view v-if="state.job?.status==='pending'" class="stage-working" role="status">正在整理{{state.job?.kind==='review'?'阶段复盘':'行动建议'}}…</view>
     <view v-if="editor || editWeek" class="stage-mask" @touchmove.stop.prevent>
       <view class="stage-sheet" role="dialog" aria-modal="true" :aria-label="editWeek?'调整行动清单':'制定阶段目标'">
-        <view class="stage-row stage-sheet-heading"><text class="stage-block-title">{{editWeek?'调整行动清单':draft?'核对目标与行动':'选择本阶段方向'}}</text><button class="stage-close" aria-label="关闭" :disabled="state.busy" @click="editWeek ? editWeek=null : closeEditor()">×</button></view>
+        <view class="stage-modal-handle"></view>
+        <view class="stage-row stage-sheet-heading">
+          <view class="stage-sheet-title-wrap">
+            <text class="stage-modal-title">{{editWeek?'调整行动清单':draft?'核对目标与行动':'选择本阶段方向'}}</text>
+            <text class="stage-modal-sub">{{editWeek?'可直接修改行动内容、次数或增减条目':draft?'内容与次数均可直接点击微调':'先聚焦一两个重点，AI 会帮你拆成每周行动'}}</text>
+          </view>
+          <button class="stage-close" aria-label="关闭" :disabled="state.busy" @click="editWeek ? editWeek=null : closeEditor()">×</button>
+        </view>
         <scroll-view scroll-y class="stage-sheet-scroll">
           <template v-if="editWeek">
-            <view v-for="(action,i) in editWeek.actions" :key="action.id||i" class="stage-draft-action"><input v-model="action.title" maxlength="200" placeholder="行动内容"/><view class="stage-row"><text>本周次数</text><picker :range="[1,2,3,4,5,6,7]" :value="action.target-1" @change="action.target=Number($event.detail.value)+1;action.count=Math.min(action.count,action.target)"><text>{{action.target}} 次 ⌄</text></picker><button v-if="editWeek.actions.length>1" class="stage-link" @click="editWeek.actions.splice(i,1)">移除</button></view></view>
-            <button v-if="editWeek.actions.length<5" class="stage-secondary" @click="editWeek.actions.push({id:null,title:'',target:1,count:0})">＋ 添加行动</button>
+            <view class="stage-modal-sec">
+              <text class="stage-modal-sec-title">本周行动清单</text>
+              <text class="stage-modal-sec-hint">点击文字或次数修改</text>
+            </view>
+            <view class="stage-action-group">
+              <view v-for="(action,i) in editWeek.actions" :key="action.id||i" class="stage-draft-row">
+                <text class="stage-idx-badge">{{i+1}}</text>
+                <input v-model="action.title" class="stage-row-input" maxlength="200" placeholder="输入行动内容" placeholder-class="stage-input-placeholder"/>
+                <picker :range="[1,2,3,4,5,6,7]" :value="action.target-1" @change="action.target=Number($event.detail.value)+1;action.count=Math.min(action.count,action.target)">
+                  <view class="stage-freq-pill"><text>{{action.target}} 次 ▾</text></view>
+                </picker>
+                <button v-if="editWeek.actions.length>1" class="stage-row-remove" aria-label="移除" @click="editWeek.actions.splice(i,1)">×</button>
+              </view>
+            </view>
+            <button v-if="editWeek.actions.length<5" class="stage-secondary stage-add-btn" @click="editWeek.actions.push({id:null,title:'',target:1,count:0})">＋ 添加行动</button>
           </template>
           <template v-else-if="draft">
-            <text class="stage-caption">{{draft.reason}}</text><text class="stage-label stage-space">本阶段目标</text><input v-for="(_,i) in draft.goals" :key="i" v-model="draft.goals[i]" class="stage-input" maxlength="80" placeholder="目标内容"/>
-            <text class="stage-label stage-space">第一周行动建议</text><view v-for="(action,i) in draft.actions" :key="i" class="stage-draft-action"><input v-model="action.title" maxlength="200"/><view class="stage-row"><text>本周次数</text><picker :range="[1,2,3,4,5,6,7]" :value="action.target-1" @change="action.target=Number($event.detail.value)+1"><text>{{action.target}} 次 ⌄</text></picker></view></view>
-            <text class="stage-caption">确认后生效。正在执行的当周清单会保留，可再单独调整。</text>
+            <view v-if="draft.reason" class="stage-ai-reason">
+              <text class="stage-ai-badge">AI 建议</text>
+              <text class="stage-ai-text">{{draft.reason}}</text>
+            </view>
+            <view class="stage-modal-sec">
+              <text class="stage-modal-sec-title">本阶段目标</text>
+              <text class="stage-modal-sec-hint">可点击修改</text>
+            </view>
+            <view class="stage-goal-fields">
+              <view v-for="(_,i) in draft.goals" :key="i" class="stage-goal-field" :class="'goal-tone-'+(i%3)">
+                <text class="stage-goal-dot"></text>
+                <input v-model="draft.goals[i]" class="stage-goal-input" maxlength="80" placeholder="目标内容" placeholder-class="stage-input-placeholder"/>
+                <text class="stage-edit-mark">✎</text>
+              </view>
+            </view>
+            <view class="stage-modal-sec">
+              <text class="stage-modal-sec-title">第一周行动建议</text>
+              <text class="stage-modal-sec-hint">点击文字或次数修改</text>
+            </view>
+            <view class="stage-action-group">
+              <view v-for="(action,i) in draft.actions" :key="i" class="stage-draft-row">
+                <text class="stage-idx-badge">{{i+1}}</text>
+                <input v-model="action.title" class="stage-row-input" maxlength="200" placeholder="行动内容" placeholder-class="stage-input-placeholder"/>
+                <picker :range="[1,2,3,4,5,6,7]" :value="action.target-1" @change="action.target=Number($event.detail.value)+1">
+                  <view class="stage-freq-pill"><text>{{action.target}} 次 ▾</text></view>
+                </picker>
+              </view>
+            </view>
+            <text class="stage-modal-footnote">确认后生效。正在执行的当周清单会保留，可再单独调整。</text>
           </template>
           <template v-else>
             <DietStageGoalForm v-model:selected="selected" v-model:note="custom" :options="goalOptions" :disabled="state.busy||!!state.pending"/>
@@ -183,7 +281,885 @@ async function openHistory(id = '') {
   </view>
 </template>
 <style scoped>
-.stage-screen{min-height:100vh;box-sizing:border-box;padding:0 21px calc(36px + env(safe-area-inset-bottom));background:#f3f2fb;color:#39364e}.stage-back{width:44px;height:44px;font-size:30px;color:#6c6385}.stage-heading{padding:24px 2px 22px}.stage-person,.stage-caption,.stage-label{display:block;font-size:12px;line-height:1.7;color:#77718c}.stage-person{color:#8973b1;letter-spacing:1px}.stage-title{display:block;margin:10px 0;font-size:25px;font-weight:600;line-height:1.4;letter-spacing:-.5px}.stage-card{padding:21px;margin-bottom:18px;border-radius:23px;background:#fff;border:1px solid #f0edf7}.stage-target{background:#fdfcff;border-color:#e9e3f5}.stage-row{display:flex;align-items:center;justify-content:space-between;gap:12px}.stage-link{min-height:40px;padding:6px 0;background:transparent;color:#8260b5;font-size:12px;line-height:1.5}.stage-goal{display:flex;gap:13px;margin:13px 0;font-size:17px;line-height:1.6;font-weight:500}.goal-number{font-size:12px;color:#b1a1ca;line-height:27px}.stage-dates{display:flex;justify-content:space-between;gap:8px;margin-top:21px;padding-top:16px;border-top:1px solid #eeebf5;font-size:10px;color:#8a819c}.stage-block-title{display:block;font-size:16px;font-weight:600;line-height:1.6}.stage-start-mark{font-size:36px;color:#c9bbdf;font-weight:300;margin-bottom:20px}.stage-start .stage-caption{margin:12px 0 22px}.stage-primary,.stage-secondary{width:100%;min-height:46px;padding:12px 16px;border-radius:15px;font-size:14px;line-height:1.5}.stage-primary{background:#8062ad;color:white}.stage-secondary{margin-top:17px;background:#f0ebf8;color:#755a9d}.stage-primary[disabled],.stage-secondary[disabled]{opacity:.5}.stage-section-heading{margin:25px 2px 12px}.stage-week-meta{font-size:11px;color:#8d82a2}.stage-progress{height:3px;border-radius:3px;background:#f0edf5;margin:15px 0 9px;overflow:hidden}.stage-progress>view{height:100%;background:#a68bc9;transition:width .2s}.stage-action{display:flex;gap:13px;padding:19px 0;border-bottom:1px solid #f3f0f7}.stage-check{flex:none;width:26px;height:26px;min-height:26px;padding:0;line-height:24px;border:1px solid #d9cde8;border-radius:9px;color:white;background:#fff;font-size:16px}.is-done .stage-check{background:#b2a0ca;border-color:#b2a0ca}.stage-action-copy{flex:1;min-width:0}.stage-action-title{display:block;font-size:14px;line-height:1.8;overflow-wrap:anywhere}.is-done .stage-action-title{text-decoration:line-through;color:#9b92a9}.stage-counter{display:flex;align-items:center;gap:10px;margin-top:9px;font-size:11px;color:#94859f}.stage-counter>text{flex:1}.stage-counter button{width:36px;height:36px;line-height:34px;background:#f5f1fa;border-radius:10px;color:#806795;font-size:18px;padding:0}.stage-small{margin-top:14px;font-size:10px}.stage-review{padding:0;overflow:hidden}.stage-review-toggle{display:flex;align-items:center;justify-content:space-between;gap:16px;width:100%;padding:22px 21px;background:transparent;text-align:left;color:#7e669d}.stage-review-toggle>view{flex:1}.stage-review-toggle .stage-caption{margin-top:5px;font-size:11px}.stage-review-body{padding:0 21px 23px}.stage-review-text{display:block;margin:12px 0 17px;font-size:14px;line-height:1.9}.stage-report{padding:17px 14px;margin:20px 0;background:#f8f6fb;border-radius:15px}.stage-report>view{padding:14px 0;border-bottom:1px solid #eee9f4}.stage-report>view>text{display:block;font-size:12px;line-height:1.9}.stage-history{margin:26px 2px}.stage-old-week{margin:14px 0;padding:16px;border-radius:16px;background:#eae8f3}.stage-old-week>text{display:block;font-size:12px;line-height:1.9;margin-bottom:6px;color:#746b86}.old-done{text-decoration:line-through;opacity:.65}.stage-history-button{display:block;width:100%;text-align:left;margin-top:10px;padding:15px;background:#fff;border-radius:13px;font-size:12px;color:#786f8b}.stage-error{padding:14px;margin:12px 0;background:#fff5f3;border-radius:13px;color:#945f62;font-size:12px;line-height:1.8;display:block}.stage-error button{color:#8d5c70;font-size:12px;background:transparent;min-height:40px}.stage-empty{padding:55px 16px;text-align:center;color:#897f98;font-size:13px}.stage-working{position:fixed;bottom:18px;left:25px;right:25px;max-width:430px;margin:auto;padding:13px 18px;border-radius:15px;background:#494059;color:#fff;font-size:12px;text-align:center;z-index:40}.stage-mask{position:fixed;inset:0;z-index:180;display:flex;align-items:flex-end;background:rgba(44,39,61,.27)}.stage-sheet{width:100%;max-width:500px;max-height:88vh;margin:0 auto;padding:14px 22px calc(18px + env(safe-area-inset-bottom));box-sizing:border-box;border-radius:27px 27px 0 0;background:#f8f6fc;display:flex;flex-direction:column}.stage-sheet-heading{flex:none;margin-bottom:15px}.stage-close{width:44px;height:44px;padding:0;line-height:44px;font-size:25px;background:transparent;color:#9985b3}.stage-sheet-scroll{height:52vh;flex:auto;min-height:0}.stage-sheet-submit{margin-top:17px;flex:none}.stage-options{display:flex;flex-wrap:wrap;gap:9px;margin:20px 0 25px}.stage-options>button{font-size:12px;line-height:1.5;padding:12px 15px;border:1px solid #e6deef;border-radius:13px;background:#fff;color:#7b6d8b}.stage-options>button.chosen{background:#e9e0f6;border-color:#c3addf;color:#725095}.stage-custom{width:100%;height:120px;box-sizing:border-box;margin:12px 0 17px;padding:15px;border-radius:14px;background:#fff;font-size:14px;line-height:1.8;color:#4b405a}.stage-input,.stage-draft-action>input{width:100%;height:46px;box-sizing:border-box;padding:10px 13px;border-radius:12px;background:#fff;font-size:14px;color:#51465f;margin:10px 0}.stage-draft-action{margin:12px 0;padding:10px 12px 13px;border-radius:15px;background:#eee9f6;font-size:12px;color:#84728f}.stage-draft-action>input{background:#fff}.stage-draft-action picker{padding:10px;background:#fff;border-radius:9px}.stage-space{margin-top:20px}button:after{border:0}@media(min-width:520px){.stage-screen{max-width:520px;margin:auto}}@media(prefers-reduced-motion:reduce){.stage-progress>view{transition:none}}
+.stage-screen {
+  min-height: 100vh;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  color: #362e49;
+  background:
+    radial-gradient(ellipse at 92% 8%, #e8d6fb 0%, transparent 48%),
+    radial-gradient(ellipse at 6% 14%, #d6e4ff 0%, transparent 45%),
+    linear-gradient(155deg, #cfdcfa 0%, #e4d5f8 46%, #efe8fa 100%);
+}
+.stage-hero-wrap {
+  padding: 0 20px 18px;
+  box-sizing: border-box;
+}
+.stage-back {
+  width: 44px;
+  height: 44px;
+  font-size: 30px;
+  color: #4f4663;
+  background: transparent;
+  padding: 0;
+  line-height: 44px;
+}
+.stage-heading {
+  padding: 10px 0 4px;
+}
+.stage-person {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: #6d5f84;
+  font-size: 12px;
+}
+.stage-avatar {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 8px;
+  background: linear-gradient(145deg, #b88ffa, #8350db);
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 600;
+  box-shadow: 0 3px 8px rgba(131, 80, 219, 0.24);
+}
+.stage-member-label {
+  font-size: 12px;
+  color: #6d5f84;
+  font-weight: 500;
+}
+.stage-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.stage-title-row {
+  align-items: flex-end;
+  margin-top: 8px;
+}
+.stage-title {
+  display: block;
+  white-space: pre-line;
+  font-size: 24px;
+  font-weight: 700;
+  line-height: 1.35;
+  letter-spacing: -0.4px;
+  color: #322945;
+}
+.stage-day {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.95);
+  color: #744db2;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.stage-day-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #8e5ce6;
+  display: inline-block;
+}
+.stage-caption,
+.stage-label {
+  display: block;
+  font-size: 12px;
+  line-height: 1.7;
+  color: #786a8e;
+}
+.stage-duration {
+  display: block;
+  color: #84749c;
+  font-size: 11px;
+  margin-top: 10px;
+  line-height: 1.7;
+}
 
-.stage-screen{background:#f6f5fa;padding-left:20px;padding-right:20px;color:#353748}.stage-heading{padding:18px 0 22px}.stage-person{display:flex;align-items:center;gap:8px;letter-spacing:0;color:#797589;font-size:12px}.stage-avatar{display:flex;align-items:center;justify-content:center;width:27px;height:27px;border-radius:50%;background:#e7e1f2;color:#8e6bb6;font-size:12px}.stage-title{white-space:pre-line;font-size:26px;line-height:1.55;letter-spacing:-.6px;margin:20px 0 12px;font-weight:650}.stage-day{flex:none;color:#9686ac;font-size:11px}.stage-day>text{font-size:25px;font-weight:400;color:#8667aa}.stage-caption{color:#878395;font-size:12px;line-height:1.9}.stage-duration{display:block;color:#9b8baa;font-size:11px;margin-top:15px;line-height:1.8}.stage-target{background:#efebf7;border-color:#e5deef;padding:17px 19px}.stage-goal{color:#57496e;font-size:18px;font-weight:600;margin:8px 0;line-height:1.7}.stage-dates{font-size:11px;margin-top:16px;padding-top:13px;border-color:#ddd3eb}.stage-label{font-size:12px;color:#9380a6}.stage-link{font-size:12px;color:#8e76a7}.stage-start{padding-top:4px}.stage-start-footer{margin-top:32px;padding-bottom:8px}.stage-start-footer .stage-caption{text-align:center;font-size:11px;margin-top:11px}.stage-primary{min-height:48px;border-radius:14px;background:#8264af;font-size:14px}.stage-section-heading{margin-top:25px}.stage-checklist{padding:18px 17px 12px}.stage-week-meta{font-size:12px;line-height:1.7}.stage-progress{margin:14px 0 4px}.stage-action{gap:4px;padding:13px 0}.stage-check{width:44px;height:44px;min-height:44px;margin:-4px 3px 0 -9px;padding:10px;border:0;background:transparent;border-radius:0;font-size:0;position:relative;line-height:24px}.stage-check:before{content:'';display:block;box-sizing:border-box;width:24px;height:24px;border:1px solid #d7cee3;border-radius:8px;background:#fff}.is-done .stage-check{background:transparent}.is-done .stage-check:before{background:#b6a2cd;border-color:#b6a2cd;content:'✓';font-size:15px;color:white;text-align:center;line-height:22px}.stage-action-copy{padding-top:2px}.stage-action-title{font-size:14px;line-height:1.8;color:#575366}.is-done .stage-action-title{color:#aaa0b7}.stage-counter{font-size:12px}.stage-counter button{width:44px;height:44px;line-height:44px}.stage-small{font-size:11px}.stage-review{margin-top:23px}.stage-review-toggle{padding:18px}.stage-review-toggle .stage-caption{font-size:12px}.stage-review-text{font-size:14px;color:#776b87;line-height:2}.stage-sheet{background:#f6f5fa}.stage-input{font-size:15px}.stage-error{background:#fff1ef;color:#965d61;font-size:12px;padding:12px 14px;line-height:1.9}.stage-notice{padding:12px 14px;margin:12px 0;border-radius:13px;background:#eeeaf5;color:#80718f;font-size:12px;line-height:1.9}.stage-notice button{background:transparent;color:#8264af;font-size:12px;line-height:1.8;padding:10px}.stage-working{background:#625372;bottom:calc(18px + env(safe-area-inset-bottom))}.stage-sheet-scroll{height:55vh}@media(max-width:350px){.stage-screen{padding-left:17px;padding-right:17px}.stage-title{font-size:23px}.stage-day{font-size:10px}.stage-day>text{font-size:22px}.stage-goal{font-size:17px}}
+/* Top Glass Goal Card */
+.stage-target {
+  margin-top: 14px;
+  padding: 14px 16px;
+  border-radius: 20px;
+  background: rgba(255, 255, 255, 0.78);
+  border: 1px solid rgba(255, 255, 255, 0.96);
+  backdrop-filter: blur(14px);
+  box-shadow: 0 6px 20px rgba(90, 68, 130, 0.06);
+}
+.stage-target-head {
+  min-height: 24px;
+}
+.stage-link {
+  min-height: 36px;
+  padding: 4px 2px;
+  background: transparent;
+  color: #794ec2;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.5;
+  margin: 0;
+}
+.stage-goals {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+}
+.stage-goal-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 11px;
+  background: #ffffff;
+  box-shadow: 0 2px 8px rgba(84, 62, 122, 0.06);
+}
+.stage-goal-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: #dd9658;
+}
+.goal-tone-1 .stage-goal-dot {
+  background: #4eb392;
+}
+.goal-tone-2 .stage-goal-dot {
+  background: #8e5ce6;
+}
+.stage-goal-text {
+  font-size: 14px;
+  font-weight: 600;
+  color: #372e4a;
+  line-height: 1.4;
+}
+.stage-dates {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(130, 108, 168, 0.14);
+  font-size: 11px;
+  color: #6d5e85;
+}
+
+/* Bottom White Sheet */
+.stage-sheet-body {
+  flex: 1;
+  background: rgba(255, 255, 255, 0.97);
+  border-top: 1px solid #ffffff;
+  border-radius: 28px 28px 0 0;
+  padding: 14px 18px calc(36px + env(safe-area-inset-bottom));
+  box-sizing: border-box;
+  box-shadow: 0 -10px 28px rgba(90, 68, 128, 0.06);
+}
+.stage-sheet-handle {
+  width: 34px;
+  height: 4px;
+  border-radius: 999px;
+  background: #d6cae8;
+  margin: 0 auto 14px;
+}
+.stage-sheet-head {
+  margin-bottom: 13px;
+}
+.stage-score-wrap {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+.stage-score-num {
+  font-size: 27px;
+  font-weight: 700;
+  color: #7c4fd0;
+  line-height: 1;
+  letter-spacing: -0.5px;
+}
+.stage-block-title {
+  display: block;
+  font-size: 15px;
+  font-weight: 600;
+  color: #3d3452;
+  line-height: 1.4;
+}
+.stage-edit-pill {
+  flex: none;
+  margin: 0;
+  padding: 6px 12px;
+  min-height: 30px;
+  line-height: 1.4;
+  font-size: 12px;
+  font-weight: 500;
+  color: #7850ba;
+  background: #f4eefc;
+  border-radius: 10px;
+}
+
+/* Week Progress Box */
+.stage-week-box {
+  padding: 11px 13px 12px;
+  border-radius: 14px;
+  background: #f8f6fc;
+  border: 1px solid #f0eaf8;
+}
+.stage-week-meta {
+  font-size: 12px;
+  color: #786a8e;
+  line-height: 1.5;
+}
+.stage-week-count {
+  color: #6c46b2;
+  font-weight: 600;
+}
+.stage-progress {
+  height: 7px;
+  border-radius: 999px;
+  background: #e9e2f6;
+  margin-top: 8px;
+  overflow: hidden;
+}
+.stage-progress > view {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #7c8ff5 0%, #8f5ee0 100%);
+  transition: width 0.2s;
+}
+
+/* Action Cards */
+.stage-actions-list {
+  margin-top: 13px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.stage-action {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 12px 13px 12px 6px;
+  border-radius: 16px;
+  background: #ffffff;
+  border: 1px solid #e6def3;
+  box-shadow: 0 4px 14px rgba(92, 70, 132, 0.05);
+}
+.stage-action.is-done {
+  background: #f9f7fc;
+  border-color: #f0eaf7;
+  box-shadow: none;
+}
+
+/* 44px Touch Target Checkbox - All Purple */
+.stage-check {
+  flex: none;
+  width: 44px;
+  height: 44px;
+  min-height: 44px;
+  margin: 0;
+  padding: 10px;
+  border: 0;
+  background: transparent;
+  border-radius: 0;
+  font-size: 0;
+  position: relative;
+  line-height: 24px;
+}
+.stage-check:before {
+  content: '';
+  display: block;
+  box-sizing: border-box;
+  width: 24px;
+  height: 24px;
+  border: 2px solid #c3b2de;
+  border-radius: 8px;
+  background: #ffffff;
+}
+.is-done .stage-check:before {
+  content: '✓';
+  border: 0;
+  background: linear-gradient(145deg, #9d72ea, #7b4cd2);
+  color: #ffffff;
+  font-size: 14px;
+  font-weight: 700;
+  text-align: center;
+  line-height: 24px;
+  box-shadow: 0 3px 8px rgba(123, 76, 210, 0.24);
+}
+.stage-action-copy {
+  flex: 1;
+  min-width: 0;
+}
+.stage-action-title {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 500;
+  line-height: 1.48;
+  color: #342c47;
+  overflow-wrap: anywhere;
+}
+.is-done .stage-action-title {
+  color: #5e5473;
+  text-decoration: none;
+}
+.stage-action-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 4px;
+  font-size: 11px;
+  color: #847698;
+  line-height: 1.4;
+}
+.stage-meta-strong {
+  color: #6f48b2;
+  font-weight: 600;
+}
+.stage-mini-bar {
+  width: 44px;
+  height: 4px;
+  border-radius: 999px;
+  background: #ece5f7;
+  overflow: hidden;
+  flex-shrink: 0;
+}
+.stage-mini-bar > view {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #8b68e8, #a77cf0);
+}
+
+/* Compact Capsule Stepper */
+.stage-stepper {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: 999px;
+  background: #f3ecfc;
+  border: 1px solid #e4d6f8;
+}
+.is-done .stage-stepper {
+  background: #f4f0fb;
+  border-color: #e9e0f6;
+}
+.stepper-btn {
+  width: 28px;
+  height: 28px;
+  min-height: 28px;
+  line-height: 28px;
+  padding: 0;
+  margin: 0;
+  border-radius: 50%;
+  background: #ffffff;
+  color: #774ec0;
+  font-size: 15px;
+  font-weight: 600;
+  text-align: center;
+  box-shadow: 0 1px 3px rgba(82, 58, 122, 0.1);
+}
+.stepper-btn.is-plus-active {
+  background: #8758db;
+  color: #ffffff;
+  box-shadow: 0 2px 6px rgba(135, 88, 219, 0.3);
+}
+.stepper-btn[disabled] {
+  color: #c9bcde;
+  background: rgba(255, 255, 255, 0.65);
+  box-shadow: none;
+  opacity: 0.75;
+}
+.stepper-val {
+  min-width: 22px;
+  text-align: center;
+  font-size: 12px;
+  font-weight: 600;
+  color: #5f3c9e;
+}
+.stage-small {
+  margin-top: 12px;
+  font-size: 11px;
+  color: #8f82a4;
+  text-align: center;
+}
+
+/* Secondary Cards inside White Sheet */
+.stage-soft-card {
+  margin-top: 16px;
+  padding: 16px;
+  border-radius: 18px;
+  background: #f8f6fc;
+  border: 1px solid #efe9f7;
+}
+.stage-review {
+  padding: 0;
+  overflow: hidden;
+}
+.stage-review-toggle {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  width: 100%;
+  padding: 16px 18px;
+  background: transparent;
+  text-align: left;
+  color: #6c46b2;
+}
+.stage-review-toggle > view {
+  flex: 1;
+}
+.stage-review-toggle .stage-caption {
+  margin-top: 4px;
+  font-size: 12px;
+}
+.stage-review-sign {
+  font-size: 18px;
+  font-weight: 500;
+  color: #7c55bc;
+}
+.stage-review-body {
+  padding: 0 18px 18px;
+}
+.stage-review-text {
+  display: block;
+  margin: 10px 0 14px;
+  font-size: 14px;
+  color: #554b6a;
+  line-height: 1.9;
+}
+.stage-report {
+  padding: 14px;
+  margin: 16px 0;
+  background: #ffffff;
+  border: 1px solid #eee9f6;
+  border-radius: 14px;
+}
+.stage-report > view {
+  padding: 10px 0;
+  border-bottom: 1px solid #f0eaf7;
+}
+.stage-report > view:last-child {
+  border-bottom: 0;
+}
+.stage-report > view > text {
+  display: block;
+  font-size: 12px;
+  line-height: 1.85;
+}
+
+/* Start & Buttons */
+.stage-start {
+  padding-top: 4px;
+}
+.stage-start .stage-caption {
+  margin: 10px 0 18px;
+}
+.stage-start-footer {
+  margin-top: 28px;
+  padding-bottom: 8px;
+}
+.stage-start-footer .stage-caption {
+  text-align: center;
+  font-size: 11px;
+  margin-top: 10px;
+}
+.stage-primary,
+.stage-secondary {
+  width: 100%;
+  min-height: 46px;
+  padding: 12px 16px;
+  border-radius: 14px;
+  font-size: 14px;
+  font-weight: 500;
+  line-height: 1.5;
+}
+.stage-primary {
+  background: linear-gradient(135deg, #9568e3, #7b4cd2);
+  color: #ffffff;
+  box-shadow: 0 6px 16px rgba(123, 76, 210, 0.22);
+}
+.stage-secondary {
+  margin-top: 14px;
+  background: #f0e8fb;
+  color: #6d47b0;
+}
+.stage-primary[disabled],
+.stage-secondary[disabled] {
+  opacity: 0.5;
+}
+
+/* History & Feedback */
+.stage-history {
+  margin: 20px 2px 6px;
+}
+.stage-old-week {
+  margin: 12px 0;
+  padding: 14px 16px;
+  border-radius: 15px;
+  background: #f6f3fb;
+  border: 1px solid #ece5f6;
+}
+.stage-old-week > text {
+  display: block;
+  font-size: 12px;
+  line-height: 1.85;
+  margin-bottom: 4px;
+  color: #665b7b;
+}
+.old-done {
+  color: #8f84a6;
+}
+.stage-history-button {
+  display: block;
+  width: 100%;
+  text-align: left;
+  margin-top: 10px;
+  padding: 14px 15px;
+  background: #f8f6fc;
+  border: 1px solid #efe9f7;
+  border-radius: 13px;
+  font-size: 12px;
+  color: #5f5475;
+}
+.stage-error {
+  padding: 12px 14px;
+  margin: 12px 0;
+  background: #fff2f0;
+  border-radius: 13px;
+  color: #965d61;
+  font-size: 12px;
+  line-height: 1.8;
+  display: block;
+}
+.stage-error button {
+  color: #8d5c70;
+  font-size: 12px;
+  background: transparent;
+  min-height: 36px;
+  padding: 4px 0;
+}
+.stage-notice {
+  padding: 12px 14px;
+  margin: 12px 0;
+  border-radius: 13px;
+  background: rgba(255, 255, 255, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.9);
+  color: #6f6188;
+  font-size: 12px;
+  line-height: 1.8;
+}
+.stage-notice button {
+  background: transparent;
+  color: #794ec2;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.8;
+  padding: 6px 0;
+}
+.stage-empty {
+  padding: 55px 16px;
+  text-align: center;
+  color: #7c6f94;
+  font-size: 13px;
+}
+.stage-working {
+  position: fixed;
+  bottom: calc(18px + env(safe-area-inset-bottom));
+  left: 25px;
+  right: 25px;
+  max-width: 430px;
+  margin: auto;
+  padding: 13px 18px;
+  border-radius: 15px;
+  background: #4e3f69;
+  color: #ffffff;
+  font-size: 12px;
+  text-align: center;
+  z-index: 40;
+}
+
+/* Modal Sheet */
+.stage-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 180;
+  display: flex;
+  align-items: flex-end;
+  background: rgba(34, 28, 52, 0.36);
+}
+.stage-sheet {
+  width: 100%;
+  max-width: 500px;
+  max-height: 86vh;
+  margin: 0 auto;
+  padding: 12px 20px calc(22px + env(safe-area-inset-bottom));
+  box-sizing: border-box;
+  border-radius: 28px 28px 0 0;
+  background: linear-gradient(180deg, #f6f2fe 0%, #ffffff 24%, #ffffff 100%);
+  border-top: 1px solid rgba(255, 255, 255, 0.96);
+  box-shadow: 0 -14px 36px rgba(42, 30, 68, 0.16);
+  display: flex;
+  flex-direction: column;
+}
+.stage-modal-handle {
+  width: 36px;
+  height: 4px;
+  border-radius: 999px;
+  background: #d5c7ea;
+  margin: 0 auto 14px;
+  flex: none;
+}
+.stage-sheet-heading {
+  flex: none;
+  align-items: flex-start;
+  margin-bottom: 18px;
+}
+.stage-sheet-title-wrap {
+  flex: 1;
+  min-width: 0;
+}
+.stage-modal-title {
+  display: block;
+  font-size: 19px;
+  font-weight: 700;
+  color: #312844;
+  line-height: 1.3;
+  letter-spacing: -0.2px;
+}
+.stage-modal-sub {
+  display: block;
+  font-size: 12px;
+  color: #827396;
+  margin-top: 4px;
+  line-height: 1.5;
+}
+.stage-close {
+  flex: none;
+  width: 34px;
+  height: 34px;
+  min-height: 34px;
+  padding: 0;
+  margin: 0;
+  border-radius: 50%;
+  line-height: 32px;
+  font-size: 20px;
+  background: #efeaf8;
+  color: #7755ad;
+  text-align: center;
+}
+.stage-sheet-scroll {
+  max-height: 60vh;
+  flex: 0 1 auto;
+  min-height: 0;
+}
+.stage-sheet-submit {
+  margin-top: 20px;
+  min-height: 49px;
+  border-radius: 16px;
+  font-size: 15px;
+  font-weight: 600;
+  box-shadow: 0 8px 20px rgba(123, 76, 210, 0.28);
+  flex: none;
+}
+.stage-ai-reason {
+  padding: 11px 13px;
+  border-radius: 15px;
+  background: linear-gradient(135deg, #f6f1fe 0%, #f1f4fe 100%);
+  border: 1px solid #e9dff8;
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+}
+.stage-ai-badge {
+  flex: none;
+  margin-top: 2px;
+  padding: 2px 6px;
+  border-radius: 6px;
+  background: #8758db;
+  color: #ffffff;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1.3;
+}
+.stage-ai-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #5b4d74;
+}
+.stage-modal-sec {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-top: 16px;
+  margin-bottom: 9px;
+}
+.stage-modal-sec:first-child {
+  margin-top: 0;
+}
+.stage-modal-sec-title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #3a314e;
+}
+.stage-modal-sec-hint {
+  font-size: 11px;
+  color: #8e80a3;
+}
+.stage-goal-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.stage-goal-field {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  height: 44px;
+  padding: 0 13px;
+  border-radius: 13px;
+  background: #f7f5fc;
+  border: 1px solid #e7dff4;
+}
+.stage-goal-input {
+  flex: 1;
+  min-width: 0;
+  height: 42px;
+  line-height: 42px;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  font-size: 14.5px;
+  font-weight: 600;
+  color: #352c49;
+}
+.stage-edit-mark {
+  flex: none;
+  font-size: 13px;
+  color: #a596bc;
+}
+.stage-action-group {
+  border-radius: 18px;
+  background: #f8f6fc;
+  border: 1px solid #ede7f7;
+  padding: 4px 13px;
+}
+.stage-draft-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 0;
+  border-bottom: 1px solid #ede6f7;
+}
+.stage-draft-row:last-child {
+  border-bottom: 0;
+}
+.stage-idx-badge {
+  flex: none;
+  width: 21px;
+  height: 21px;
+  line-height: 21px;
+  text-align: center;
+  border-radius: 7px;
+  background: #f1e9fc;
+  color: #7449b8;
+  font-size: 11px;
+  font-weight: 700;
+}
+.stage-row-input {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  line-height: 34px;
+  padding: 0;
+  margin: 0;
+  background: transparent;
+  font-size: 13.5px;
+  font-weight: 500;
+  color: #362e49;
+}
+.stage-input-placeholder {
+  color: #a396b8;
+  font-weight: 400;
+}
+.stage-freq-pill {
+  flex: none;
+  padding: 5px 10px;
+  border-radius: 10px;
+  background: #ffffff;
+  border: 1px solid #e4d9f5;
+  color: #6d44b4;
+  font-size: 12px;
+  font-weight: 600;
+  line-height: 1.3;
+  box-shadow: 0 1px 4px rgba(84, 62, 122, 0.05);
+  white-space: nowrap;
+}
+.stage-row-remove {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  min-height: 24px;
+  line-height: 22px;
+  padding: 0;
+  margin: 0;
+  border-radius: 50%;
+  background: #efe7fa;
+  color: #846db0;
+  font-size: 15px;
+  text-align: center;
+}
+.stage-add-btn {
+  margin-top: 12px;
+}
+.stage-modal-footnote {
+  display: block;
+  margin-top: 12px;
+  font-size: 11px;
+  color: #9385a8;
+  text-align: center;
+  line-height: 1.5;
+}
+button::after {
+  border: 0;
+}
+@media (min-width: 520px) {
+  .stage-screen {
+    max-width: 520px;
+    margin: auto;
+  }
+}
+@media (max-width: 350px) {
+  .stage-hero-wrap {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
+  .stage-sheet-body {
+    padding-left: 14px;
+    padding-right: 14px;
+  }
+  .stage-title {
+    font-size: 21px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .stage-progress > view {
+    transition: none;
+  }
+}
 </style>

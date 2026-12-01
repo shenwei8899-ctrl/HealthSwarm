@@ -1,11 +1,15 @@
 <script setup>
-import {ref,computed} from 'vue'
+import {ref,computed,watch} from 'vue'
 import {request} from '../services/request.js'
 import {storageContext} from '../services/storage.js'
 import {newHealthRequestId} from '../services/health-request-id.js'
+import {planningProfileIssues,profileCompletionUrl} from '../services/planning-profile-issues.js'
 const props=defineProps({plan:Object,familyId:String,members:{type:Array,default:()=>[]},busy:Boolean,entryOnly:Boolean,overlayOnly:Boolean})
 const emit=defineEmits(['updated','open','close'])
 const opened=ref(false),scope=ref('all'),selected=ref([]),saving=ref(false),error=ref(''),baseVersion=ref(null)
+let ownerScope=storageContext()
+function resetPrivate(){ownerScope=storageContext();opened.value=false;selected.value=[];error.value='';serverProblems.value=[];baseVersion.value=null;saving.value=false}
+watch([()=>props.familyId,()=>props.plan],()=>{if(ownerScope!==storageContext())resetPrivate()},{flush:'sync'})
 const mealTypes=['breakfast','lunch','dinner'],labels={breakfast:'早餐',lunch:'午餐',dinner:'晚餐'}
 const state=computed(()=>props.plan?.roster||{})
 const summary=computed(()=>{
@@ -14,19 +18,27 @@ const summary=computed(()=>{
 })
 const targets=computed(()=>(scope.value==='all'?mealTypes:[scope.value]).filter(m=>props.plan?.meals.some(item=>item.meal_type===m)&&!state.value[m]?.execution_locked))
 const validSelected=computed(()=>selected.value.filter(id=>props.members.some(person=>person.id===id)))
+const serverProblems=ref([])
+const profileProblems=computed(()=>planningProfileIssues([...props.members.filter(person=>validSelected.value.includes(person.id)&&person.planningIssues?.length).map(person=>({member_id:person.id,name:person.name,can_edit:person.planningCanEdit,fields:person.planningIssues})),...serverProblems.value.filter(p=>{
+ const person=props.members.find(m=>m.id===p.member_id)
+ const freshComplete=Array.isArray(person?.planningIssues)&&!person.planningIssues.length&&person.version!=null&&p.version!=null&&person.version>p.version
+ return validSelected.value.includes(p.member_id)&&!person?.planningIssues?.length&&!freshComplete
+})]))
+function completeProfile(problem){if(ownerScope!==storageContext()){resetPrivate();return}if(saving.value||props.busy)return;const url=profileCompletionUrl(problem);if(url)uni.navigateTo({url})}
 function choose(value){if(value!=='all'&&(state.value[value]?.execution_locked||!props.plan?.meals.some(m=>m.meal_type===value)))return;scope.value=value;const m=props.plan?.meals.find(m=>value==='all'?!state.value[m.meal_type]?.execution_locked:m.meal_type===value);selected.value=(m?.members||[]).map(p=>p.id).filter(id=>props.members.some(person=>person.id===id))}
 function open(){if(props.busy||saving.value||!props.plan)return;if(props.entryOnly){emit('open');return}error.value='';baseVersion.value=props.plan.version;choose('all');opened.value=true}
 function close(){if(saving.value)return;opened.value=false;emit('close')}
 function toggle(id){selected.value=selected.value.includes(id)?selected.value.filter(v=>v!==id):[...selected.value,id]}
 async function confirm(){
- if(saving.value||!targets.value.length||!validSelected.value.length)return
+ if(ownerScope!==storageContext()){resetPrivate();return}
+ if(saving.value||!targets.value.length||!validSelected.value.length||profileProblems.value.length)return
  const owner=storageContext();saving.value=true;error.value=''
  try{
   await request({path:`/api/family/${encodeURIComponent(props.familyId)}/daily-meal-plans/${props.plan.date}/members`,method:'POST',
    data:{client_request_id:newHealthRequestId(),version:baseVersion.value,meal_types:targets.value,member_ids:validSelected.value,consumed:false}})
   if(owner!==storageContext())return
   opened.value=false;emit('close');emit('updated')
- }catch(e){if(owner===storageContext())error.value=e.message||'暂未完成，请刷新核对后重试'}finally{saving.value=false}
+ }catch(e){if(owner===storageContext()){error.value=e.message||'暂未完成，请刷新核对后重试';serverProblems.value=e.businessCode==='profile_incomplete'?planningProfileIssues(e.profileIssues):[]}}finally{if(owner===storageContext())saving.value=false}
 }
 if(props.overlayOnly)open()
 </script>
@@ -44,8 +56,9 @@ if(props.overlayOnly)open()
      <button v-for="person in members" :key="person.id" role="checkbox" :aria-checked="selected.includes(person.id)" :disabled="saving" @click="toggle(person.id)"><text class="roster-name">{{person.name}}</text><text class="roster-check" aria-hidden="true">{{selected.includes(person.id)?'✓':'○'}}</text></button>
     </scroll-view>
     <view class="roster-footer">
+     <view v-for="problem in profileProblems" :key="problem.member_id" class="roster-error"><text>{{problem.name}}：{{problem.fields.map(field=>field.message).join('、')}}</text><button v-if="problem.can_edit" :disabled="saving" @click="completeProfile(problem)">去补齐</button><text v-else>请由本人或有权限的家人补齐资料。</text></view>
      <text v-if="error" class="roster-error" role="alert">{{error}}</text>
-     <button class="roster-confirm" :disabled="saving||!validSelected.length||!targets.length" @click="confirm">{{saving?'正在保存…':'确认更新 · '+validSelected.length+'人'}}</button>
+     <button class="roster-confirm" :disabled="saving||!validSelected.length||!targets.length||!!profileProblems.length" @click="confirm">{{saving?'正在保存…':'确认更新 · '+validSelected.length+'人'}}</button>
     </view>
    </view>
   </view>

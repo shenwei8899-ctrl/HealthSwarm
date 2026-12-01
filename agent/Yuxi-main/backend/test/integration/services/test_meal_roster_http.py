@@ -21,7 +21,7 @@ from test.integration.services.test_onboarding_preparation_http import (
 from yuxi.services.meal_roster_service import verify_roster_publish, roster_targets
 from yuxi.services.health_vision_types import HealthVisionError
 from yuxi.storage.postgres.models_health import HealthDailyMealPlan
-from yuxi.storage.postgres.models_business import TaskRecord
+from yuxi.storage.postgres.models_business import FamilyArchive, TaskRecord
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -87,6 +87,49 @@ async def test_save_updates_only_unconsumed_default_meals_and_replays_once(famil
             == 2
         )
         assert rows[1].archive_meals["lunch"]["members"] == rows[0].archive_meals["lunch"]["members"]
+
+
+async def test_admin_removal_updates_only_affected_unexecuted_meals(family_profile_http):
+    """移出和餐次任务在同次写入生效，已记早餐与历史归档保持原样。"""
+    client, sessions, users = family_profile_http
+    family, _, _, profile, today = await setup_rows(family_profile_http)
+    owner_id = profile["selfMemberId"]
+    child_id = profile["memberRefs"]["child"]
+    child = {"id": child_id, "name": "合成家人"}
+    async with sessions.begin() as db:
+        stored = await db.get(FamilyArchive, family["id"])
+        stored.settings = {**stored.settings, "default_diners": [owner_id, child_id]}
+        rows = (await db.scalars(select(HealthDailyMealPlan).order_by(HealthDailyMealPlan.plan_date))).all()
+        for row in rows:
+            archive = deepcopy(row.archive_meals)
+            for meal in ("breakfast", "lunch"):
+                archive[meal]["members"].append(child)
+            archive["dinner"]["members"] = [child]
+            row.archive_meals = archive
+    await record_actual(client, users["self"], next(m for m in profile["members"] if m["id"] == owner_id)["healthMemberId"], today)
+    current = (await client.get(f"/api/family/{family['id']}", headers=users["self"])).json()
+    target = next(m for m in current["members"] if m["id"] == child_id)
+    path = f"/api/family/{family['id']}/members/{child_id}/status"
+    body = {"is_active": False, "expected_version": target["relationship_version"]}
+    response = await client.put(path, headers=users["self"], json=body)
+    assert response.status_code == 200, response.text
+    assert response.json()["is_active"] is False
+    assert (await client.put(path, headers=users["self"], json=body)).status_code == 409
+    fresh = (await client.get(f"/api/family/{family['id']}/miniapp-profile", headers=users["self"])).json()
+    assert fresh["defaultDiners"] == [owner_id]
+    assert {member["id"] for member in fresh["members"]} == {owner_id}
+    async with sessions() as db:
+        history, current, future = (
+            await db.scalars(select(HealthDailyMealPlan).order_by(HealthDailyMealPlan.plan_date))
+        ).all()
+        assert history.version == 1 and "_roster" not in history.meal_sources
+        assert current.archive_meals == history.archive_meals == future.archive_meals
+        today_roster = current.meal_sources["_roster"]
+        assert today_roster.get("breakfast", {}).get("status") != "pending"
+        assert today_roster["lunch"] == {"mode": "default", "status": "pending", "target_ids": [owner_id]}
+        assert today_roster["dinner"] == {"mode": "explicit", "status": "failed", "target_ids": []}
+        assert future.meal_sources["_roster"]["breakfast"]["target_ids"] == [owner_id]
+        assert await db.scalar(select(func.count()).select_from(TaskRecord).where(TaskRecord.type == "meal_roster_v1")) == 2
 
 
 async def test_roster_endpoint_cannot_create_a_second_consumption_fact(family_profile_http):

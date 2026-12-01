@@ -6,7 +6,7 @@ import FamilyMemberDeck from './FamilyMemberDeck.vue'
 import CloudMemberDetail from './CloudMemberDetail.vue'
 import FamilyInviteSheet from './FamilyInviteSheet.vue'
 import {loadCloudProfile} from '../services/cloud-profile.js'
-import {storageContext} from '../services/storage.js'
+import {scopedStorage,storageContext} from '../services/storage.js'
 import {getSession} from '../services/session.js'
 import {request} from '../services/request.js'
 const props=defineProps({shareState:Object})
@@ -69,7 +69,27 @@ function clearSheet(){clearTimeout(sheetTimer);sheetId.value='';sheetContext='';
 function requestSheetClose(){if(!sheetClosing.value)sheetDetail.value?.requestClose?.()}
 function closeSheet(){if(sheetClosing.value)return;sheetClosing.value=true;sheetTimer=setTimeout(()=>{clearSheet();void refreshCard()},240)}
 function updateSaved(next){if(sheetContext===storageContext()&&next?.householdId===profile.value?.householdId){profile.value=next;sheetName.value=sheetMember.value?.name||sheetName.value}}
-async function refreshCard(){const ticket=epoch,context=storageContext();try{const next=await loadCloudProfile({openConsultation:false,readConfiguration:false});if(ticket===epoch&&context===storageContext()&&next.householdId===profile.value?.householdId)profile.value=next}catch(e){if(ticket===epoch&&[401,403,404,410].includes(Number(e.code)))discard()}}
+function memberRemoved({ familyId, memberId }) {
+ const ticket = epoch, context = sheetContext
+ if (!isCurrentFamily(ticket, context, familyId) || sheetMember.value?.id !== memberId) return
+ const previous = profile.value
+ profile.value = {
+  ...previous,
+  members: previous.members.filter(member => member.id !== memberId),
+  defaultDiners: (previous.defaultDiners || []).filter(id => id !== memberId),
+ }
+ select(profile.value.selfMemberId || profile.value.members[0]?.id || '')
+ inviteOpen.value = false
+ emit('discard-invites')
+ try { scopedStorage.setStorageSync('family-profile-v2', null) } catch { /* 已停用回执仍然有效。 */ }
+ sheetClosing.value = true
+ sheetTimer = setTimeout(() => {
+  clearSheet()
+  if (isCurrentFamily(ticket, context, familyId)) void refreshCard({ fresh: true })
+ }, 240)
+ uni.showToast({ title: '已移出家庭', icon: 'success' })
+}
+async function refreshCard({fresh=false}={}){const ticket=epoch,context=storageContext();try{const next=await loadCloudProfile({openConsultation:false,readConfiguration:false,...(fresh?{fresh:true}:{})});if(ticket===epoch&&context===storageContext()&&next.householdId===profile.value?.householdId)profile.value=next}catch(e){if(ticket===epoch&&[401,403,404,410].includes(Number(e.code)))discard()}}
 function beginDrag(event){const p=event.touches?.[0];dragStart=p?{x:p.clientX,y:p.clientY}:null}
 function endDrag(event){const p=event.changedTouches?.[0],start=dragStart;dragStart=null;if(!p||!start)return;const dy=p.clientY-start.y;if(Math.abs(dy)<50||Math.abs(dy)<Math.abs(p.clientX-start.x)*1.4)return;if(dy>0)requestSheetClose();else sheetExpanded.value=true}
 function manage(){if(owner.value&&profileContext.value===storageContext())uni.navigateTo({url:'/pages/onboarding/index'})}
@@ -102,7 +122,7 @@ onUnmounted(()=>{remembered=null;clearSheet();discard()})
    <view class="archive-sheet-backdrop" aria-hidden="true" @click="requestSheetClose" @touchmove.stop.prevent @wheel.prevent/>
    <view class="archive-sheet-window" :class="{'is-expanded':sheetExpanded}" role="dialog" aria-modal="true" :aria-label="sheetName+'的健康档案'">
     <view class="archive-sheet-hero" @touchstart="beginDrag" @touchend="endDrag"><view class="sheet-grab"/><text class="sheet-title">健康档案</text><text class="sheet-person">{{sheetName}}</text><image class="sheet-assistant" src="/static/chat/nutrition-boy-v3-poster.png" mode="aspectFit" aria-hidden="true"/><button class="sheet-close" aria-label="关闭档案面板" @click.stop="requestSheetClose">×</button></view>
-    <view class="sheet-detail"><CloudMemberDetail ref="sheetDetail" :key="sheetId" :id="sheetId" :initial-section="sheetSection" :share-ready="!!props.shareState?.options?.some(o=>o.key===sheetMember?.id&&!!o.code)" :share-error="props.shareState?.error" :share-busy="props.shareState?.busy" @prepare-invite="prepareInvite" @manage-invite="openInvites" embedded @close="closeSheet" @saved="updateSaved"/></view>
+    <view class="sheet-detail"><CloudMemberDetail ref="sheetDetail" :key="sheetId" :id="sheetId" :initial-section="sheetSection" :share-ready="!!props.shareState?.options?.some(o=>o.key===sheetMember?.id&&!!o.code)" :share-error="props.shareState?.error" :share-busy="props.shareState?.busy" @prepare-invite="prepareInvite" @manage-invite="openInvites" embedded @close="closeSheet" @saved="updateSaved" @removed="memberRemoved"/></view>
    </view>
   </view>
  </view>

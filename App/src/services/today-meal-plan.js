@@ -153,6 +153,10 @@ export function createTodayMealPlan({ state, onPlan = () => {}, read = readDaily
       state.issue = needsInput || incomplete
       state.notice = needsInput ? '还有配餐问题需要确认。' : incomplete && state.plan ? '三餐尚未配齐，已有餐次可继续查看。' : ''
       state.action = needsInput ? 'answer' : incomplete && state.plan ? 'regenerate' : ''
+      if (!needsInput && mealTypes.some(type => plan.roster?.[type]?.status === 'failed' && plan.roster[type].target_ids?.length === 0)) {
+        state.issue = true
+        state.notice = '有餐次需要重新选择就餐成员。'
+      }
       if (rosterUpdating(plan)) {state.label='正在按新的就餐成员更新餐单';state.notice=state.label}
       if (active(plan.pending?.status)) updating()
       if (plan.pending?.status === 'reference_candidates') showCandidatePending(plan.pending)

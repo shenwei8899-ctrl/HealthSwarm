@@ -4,7 +4,7 @@ import { captureInvitation, rememberInvitation } from './family-invitations.js'
 import { storageContext } from './storage.js'
 import { getSession } from './session.js'
 const apiPages = new Set(['pages/referral/index', 'pages/index/index', 'pages/invite/index', 'pages/account/index', 'pages/family-shared/index',
-  'pages/records/index', 'pages/meal-photo/index', 'pages/indicators/index', 'pages/chat/agent', 'pages/chat/camera', 'pages/chat/history', 'pages/profile/member', 'pages/scan/index', 'pages/records/detail', 'pages/memories/index', 'pages/feedback/index', 'pages/exclusive-plans/index', 'pages/exclusive-plans/detail', 'pages/exclusive-plans/schedule', 'pages/health/vision', 'pages/health/plans',
+  'pages/records/index', 'pages/meal-photo/index', 'pages/indicators/index', 'pages/chat/camera', 'pages/chat/history', 'pages/profile/member', 'pages/scan/index', 'pages/records/detail', 'pages/memories/index', 'pages/feedback/index', 'pages/exclusive-plans/index', 'pages/exclusive-plans/detail', 'pages/exclusive-plans/schedule', 'pages/health/vision', 'pages/health/plans',
   'pages/family-select/index', 'pages/my/index', 'pages/profile/index', 'pages/settings/index', 'pages/settings/privacy', 'pages/settings/feedback',
   'pages/onboarding/index', 'pages/onboarding/preparing', 'pages/chat/index', 'pages/shop/index', 'pages/recipe/index', 'pages/supplier/index',
   'pages/orders/index', 'pages/orders/detail', 'pages/address/index', 'pages/address/edit', 'pages/meals/detail', 'pages/meals/purchase'])

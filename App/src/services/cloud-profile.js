@@ -18,7 +18,13 @@ export async function loadCloudProfile(options = {}) {
     return fetchCloudProfile(options)
   }
   const key = JSON.stringify([account.accountId, account.token, account.householdId, sessionRevision(), pendingInvitation()])
-  if (profileRead?.key === key) return profileRead.promise
+  if (profileRead?.key === key) {
+    if (!options.fresh) return profileRead.promise
+    const revision = sessionRevision()
+    await profileRead.promise.catch(() => {})
+    if (revision !== sessionRevision()) throw new Error('账号已变化，请重新进入。')
+    return loadCloudProfile(options)
+  }
   const flight = {key}
   profileRead = flight
   flight.promise = fetchCloudProfile(options).finally(() => { if (profileRead === flight) profileRead = null })

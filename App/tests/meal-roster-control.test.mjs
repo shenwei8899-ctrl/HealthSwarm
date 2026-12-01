@@ -1,15 +1,41 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
-import {ref,computed} from 'vue'
+import {ref,computed,reactive,watch} from 'vue'
+import {planningProfileIssues,profileCompletionUrl} from '../src/services/planning-profile-issues.js'
 function fixture(send=async()=>({data:{}})){
  const source=readFileSync(new URL('../src/components/MealRosterControl.vue',import.meta.url),'utf8').split('<script setup>')[1].split('</script>')[0].replace(/^import .*$/gm,'')
  const calls=[],events=[];let owner='account'
- const props={familyId:'f',members:[{id:'a',name:'我'},{id:'b',name:'李女士'}],plan:{date:'2026-11-24',version:3,roster:{breakfast:{execution_locked:true}},meals:['breakfast','lunch','dinner'].map(meal_type=>({meal_type,members:[{id:'a',name:'我'}]}))}}
- const deps={ref,computed,defineProps:()=>props,defineEmits:()=> (...args)=>events.push(args),request:async data=>{calls.push(data);return send(data)},storageContext:()=>owner,newHealthRequestId:()=> 'request'}
- const view=new Function('deps',`const {${Object.keys(deps)}}=deps;${source};return {open,choose,toggle,confirm,opened,selected,targets,summary,error,saving}`)(deps)
+ const props=reactive({familyId:'f',members:[{id:'a',name:'我'},{id:'b',name:'李女士'}],plan:{date:'2026-11-24',version:3,roster:{breakfast:{execution_locked:true}},meals:['breakfast','lunch','dinner'].map(meal_type=>({meal_type,members:[{id:'a',name:'我'}]}))}})
+ const deps={ref,computed,watch,planningProfileIssues,profileCompletionUrl,defineProps:()=>props,defineEmits:()=> (...args)=>events.push(args),request:async data=>{calls.push(data);return send(data)},storageContext:()=>owner,newHealthRequestId:()=> 'request'}
+ const view=new Function('deps',`const {${Object.keys(deps)}}=deps;${source};return {open,choose,toggle,confirm,opened,selected,targets,summary,error,saving,profileProblems}`)(deps)
  return {view,props,calls,events,setOwner:v=>owner=v}
 }
+test('incomplete selected member shows precise fields and cannot queue roster generation',async()=>{
+ const h=fixture();h.props.members[1].planningIssues=[{field:'height_cm',label:'身高',message:'请填写身高',reason:'missing',section:'basic'}];h.props.members[1].planningCanEdit=true
+ h.view.open();h.view.toggle('b')
+ assert.equal(h.view.profileProblems.value[0].name,'李女士')
+ assert.equal(h.view.profileProblems.value[0].fields[0].label,'身高')
+ await h.view.confirm();assert.equal(h.calls.length,0)
+ h.props.members[1].planningIssues=[]
+ await h.view.confirm();assert.equal(h.calls.length,1)
+})
+test('server profile validation cannot be bypassed by a stale complete member projection',async()=>{
+ const h=fixture(async()=>{throw Object.assign(new Error('请补齐李女士的资料'),{businessCode:'profile_incomplete',profileIssues:[{member_id:'b',name:'李女士',version:2,can_edit:false,fields:[{field:'height_cm',label:'身高',message:'请填写身高'}]}]})})
+ h.props.members[1].planningIssues=[];h.props.members[1].version=2
+ h.view.open();h.view.toggle('b');await h.view.confirm()
+ assert.equal(h.view.profileProblems.value.length,1)
+ assert.equal(h.events.length,0)
+ await h.view.confirm();assert.equal(h.calls.length,1)
+})
+test('switching accounts after a profile error removes old member names and field lists',async()=>{
+ const h=fixture(async()=>{throw Object.assign(new Error('合成旧账号成员：身高'),{businessCode:'profile_incomplete',profileIssues:[{member_id:'b',name:'合成旧账号成员',can_edit:true,fields:[{field:'height_cm',label:'身高'}]}]})})
+ h.view.open();h.view.toggle('b');await h.view.confirm()
+ assert.match(h.view.error.value,/旧账号/)
+ h.setOwner('other');h.props.familyId='new-family';h.props.plan={...h.props.plan,version:9}
+ assert.equal(h.view.error.value,'');assert.equal(h.view.opened.value,false)
+ assert.deepEqual(h.view.profileProblems.value,[]);assert.deepEqual(h.view.selected.value,[])
+})
 test('top-level roster selects all uneaten meals and submits the newly selected relative',async()=>{
  const h=fixture();h.view.open();h.view.toggle('b');await h.view.confirm()
  assert.deepEqual(h.calls[0].data,{client_request_id:'request',version:3,meal_types:['lunch','dinner'],member_ids:['a','b'],consumed:false})

@@ -80,14 +80,16 @@ def roster_targets(archive, state, old_diners, new_diners):
     return targets
 
 
-async def schedule_default_roster(session, uid, family, previous):
-    """档案保存事务内登记所有未执行日期的更新，不依赖页面继续运行。"""
+async def schedule_default_roster(session, uid, family, previous, *, removed_member_id=None):
+    """在家庭事务内登记未执行日期的名单更新。"""
     diners = sorted((family.settings or {}).get("default_diners", []))
-    if diners == sorted(previous) or not diners:
+    defaults_changed = diners != sorted(previous)
+    if removed_member_id is None and (not defaults_changed or not diners):
         return
-    from yuxi.services.exclusive_roster_service import schedule_exclusive_roster
+    if defaults_changed and diners:
+        from yuxi.services.exclusive_roster_service import schedule_exclusive_roster
 
-    await schedule_exclusive_roster(session, uid, family)
+        await schedule_exclusive_roster(session, uid, family)
     today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
     rows = (
         await session.scalars(
@@ -102,9 +104,37 @@ async def schedule_default_roster(session, uid, family, previous):
     ).all()
     for row in rows:
         state = await current_roster(session, row, lock=True)
+        if removed_member_id is not None:
+            targets = removed_member_targets(row.archive_meals or {}, state, previous, diners, removed_member_id)
+            obsolete = removed_member_id in (row.pending or {}).get("selection", {}).get("participant_ids", [])
+            if obsolete:
+                row.pending = {}
+            if targets:
+                await register_roster(session, uid, row, targets, mode=None)
+            elif obsolete:
+                row.version += 1
+                row.updated_at = utc_now_naive()
+            continue
         targets = roster_targets(row.archive_meals or {}, state, previous, diners)
         if targets:
             await register_roster(session, uid, row, targets, mode="default")
+
+
+def removed_member_targets(archive, state, previous, diners, removed_id):
+    """仅重排引用被移出成员的餐次，单餐例外保留其余成员。"""
+    targets = {}
+    for kind in MEALS:
+        policy = state.get(kind, {})
+        if policy.get("execution_locked"):
+            continue
+        saved_ids = sorted(member["id"] for member in archive.get(kind, {}).get("members", []))
+        planned_ids = policy.get("target_ids", saved_ids)
+        if removed_id not in planned_ids and removed_id not in saved_ids:
+            continue
+        mode = policy.get("mode") or ("default" if saved_ids == sorted(previous) else "explicit")
+        ids = diners if mode == "default" else [mid for mid in planned_ids if mid != removed_id]
+        targets[kind] = (mode, sorted(ids))
+    return targets
 
 
 async def change_roster(uid, fid, day, data):
@@ -134,8 +164,13 @@ async def change_roster(uid, fid, day, data):
         if data.consumed:
             raise HealthVisionError("meal_recording_required", "请通过记餐流程确认实际用餐", 409)
         service = FamilyService(session, uid)
+        selected_members = []
         for mid in data.member_ids:
-            await service.context(fid, str(mid))
+            family, member = await service.context(fid, str(mid))
+            selected_members.append(member)
+        from yuxi.services.miniapp_profile_types import require_complete_planning_profiles
+
+        require_complete_planning_profiles(selected_members, family=family, uid=uid)
         targets = {m: sorted(map(str, data.member_ids)) for m in meals if not state.get(m, {}).get("execution_locked")}
         if not targets:
             raise HealthVisionError("meal_has_records", "所选餐次已有记餐，保留原安排", 409)
@@ -153,26 +188,32 @@ async def register_roster(session, uid, row, targets, *, mode, request_id=None):
     from yuxi.services.task_service import tasker
 
     state = await current_roster(session, row, lock=True)
-    for meal, ids in targets.items():
+    for meal, target in targets.items():
+        if mode is None:
+            meal_mode, ids = target
+        else:
+            meal_mode, ids = mode, target
         state[meal] = {
             **state.get(meal, {}),
-            "mode": mode or state.get(meal, {}).get("mode", "default"),
+            "mode": meal_mode,
             "target_ids": ids,
-            "status": "pending",
+            "status": "pending" if ids else "failed",
         }
     revision = row.version + 1
-    payload = {"uid": uid, "family_id": row.family_id, "date": str(row.plan_date), "revision": revision}
-    task, _ = await tasker.create_unique_in_session(
-        session,
-        name="按新就餐成员更新餐单",
-        task_type="meal_roster_v1",
-        payload=payload,
-        payload_match=payload,
-        timeout_seconds=1200,
-    )
-    session.info.setdefault("meal_roster_tasks", []).append(task)
+    task = None
+    if any(state.get(meal, {}).get("status") == "pending" for meal in MEALS):
+        payload = {"uid": uid, "family_id": row.family_id, "date": str(row.plan_date), "revision": revision}
+        task, _ = await tasker.create_unique_in_session(
+            session,
+            name="按新就餐成员更新餐单",
+            task_type="meal_roster_v1",
+            payload=payload,
+            payload_match=payload,
+            timeout_seconds=1200,
+        )
+        session.info.setdefault("meal_roster_tasks", []).append(task)
     state.pop("active_request", None)
-    state.update(task_id=task.id, revision=revision, request_id=request_id)
+    state.update(task_id=task.id if task else None, revision=revision, request_id=request_id)
     row.meal_sources = {**row.meal_sources, "_roster": roster_intent(state)}
     row.version, row.updated_at = revision, utc_now_naive()
     return task

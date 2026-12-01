@@ -83,6 +83,30 @@ export async function saveMemberProfile(familyId, source, original, draft, extra
   }
 }
 
+export async function removeFamilyMember(familyId, memberId, relationshipVersion, send = request) {
+  const current = currentSession(familyId)
+  const { data } = await send({
+    path: `/api/family/${encodeURIComponent(familyId)}/members/${encodeURIComponent(memberId)}/status`,
+    method: 'PUT',
+    data: { is_active: false, expected_version: relationshipVersion },
+  })
+  current()
+  if (data?.id !== memberId || data.is_active !== false || data.relationship_version !== relationshipVersion + 1) {
+    throw Object.assign(new Error('移出结果尚未确认'), { code: 'REMOVAL_UNCONFIRMED' })
+  }
+}
+
+export async function readFamilyMemberStatus(familyId, memberId, send = request) {
+  const current = currentSession(familyId)
+  const { data } = await send({ path: '/api/family/' + encodeURIComponent(familyId) })
+  current()
+  if (data?.id === familyId && data.is_owner === true) {
+    if (data.members?.some(row => row.id === memberId && row.is_active === true)) return 'active'
+    if (data.inactive_members?.some(row => row.id === memberId && row.is_active === false)) return 'inactive'
+  }
+  throw new Error('无法核对这位成员的当前状态，请刷新家庭档案。')
+}
+
 export async function startMemberAnalysis(familyId, member, policy, purpose='consultation', send=request) {
   const current=currentSession(familyId),key=`member-analysis-pending:${familyId}:${member.id}:${purpose}`
   if(!policy?.processor||!policy?.policy_version)throw new Error('分析服务尚未配置，请稍后再试。资料仍可查看和修改。')

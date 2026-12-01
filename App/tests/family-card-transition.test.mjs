@@ -72,12 +72,12 @@ test('unknown and incomplete restrictions never become a no-restrictions claim',
 })
 
 function overview() {
- const hooks = {}, pending = [], options = [], navigations = []
+ const hooks = {}, pending = [], options = [], navigations = [], events = [], toasts = []
  let context = 'account-a/family-a/revision-1'
  const source = readFileSync(new URL('../src/components/CloudFamilyOverview.vue', import.meta.url), 'utf8')
  const code = source.match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .*$/gm, '')
- const dependencies = { defineProps:()=>({}),defineEmits:()=>()=>{}, ref, computed, onMounted: fn => { hooks.mounted = fn }, onUnmounted: fn => { hooks.unmounted = fn }, onShow: fn => { hooks.show = fn }, onHide: fn => { hooks.hide = fn }, onBackPress(){}, storageContext: () => context, getSession: () => ({ householdId: 'family-a' }), request:async()=>({data:{}}), uni: { navigateTo: value => navigations.push(value) }, loadCloudProfile: value => { options.push(value); return new Promise((resolve, reject) => pending.push({ resolve, reject })) } }
- const exposed = new Function('deps', `const {${Object.keys(dependencies)}}=deps;${code};return {props,load,select,detail,manage,profile,profileContext,selectedId,error,sheetId,sheetSection,updateSaved,owner,busy,transfer,transferError,transferBusy,inviteOpen,sheetClosing,sheetExpanded,sheetName,sheetMember,openInvites,confirmTransfer,prepareInvite,requestSheetClose,beginDrag,endDrag,closeSheet,emit}`)(dependencies)
+ const dependencies = { defineProps:()=>({}),defineEmits:()=> (...args)=>events.push(args), ref, computed, onMounted: fn => { hooks.mounted = fn }, onUnmounted: fn => { hooks.unmounted = fn }, onShow: fn => { hooks.show = fn }, onHide: fn => { hooks.hide = fn }, onBackPress(){}, storageContext: () => context, scopedStorage:{setStorageSync(){}}, getSession: () => ({ householdId: 'family-a' }), request:async()=>({data:{}}), uni: { navigateTo: value => navigations.push(value), showToast: value => toasts.push(value) }, loadCloudProfile: value => { options.push(value); return new Promise((resolve, reject) => pending.push({ resolve, reject })) } }
+ const exposed = new Function('deps', `const {${Object.keys(dependencies)}}=deps;${code};return {props,load,select,detail,manage,profile,profileContext,selectedId,error,sheetId,sheetSection,updateSaved,owner,busy,transfer,transferError,transferBusy,inviteOpen,sheetClosing,sheetExpanded,sheetName,sheetMember,openInvites,confirmTransfer,prepareInvite,requestSheetClose,beginDrag,endDrag,closeSheet,memberRemoved,emit}`)(dependencies)
  const data = () => ({ householdId: 'family-a', selfMemberId: 'self', isOwner: true, members: people() })
  const stub = {render:()=>null}
  let render
@@ -85,8 +85,27 @@ function overview() {
   render ||= compile(source.slice(source.indexOf('<template>')+10,source.lastIndexOf('</template>')),{isCustomElement:tag=>['view','text','image'].includes(tag)})
   return renderToString(createSSRApp({render,components:{AppNavBar:stub,FamilyMemberDeck:stub,FamilyInviteSheet:stub,CloudMemberDetail:stub},setup:()=>({...exposed,uni:dependencies.uni})}))
  }
- return { ...exposed, hooks, pending, options, navigations, data, html, changeContext: value => { context = value } }
+ return { ...exposed, hooks, pending, options, navigations, events, toasts, data, html, changeContext: value => { context = value } }
 }
+
+test('confirmed removal clears the open card and invitation options before a fresh read', async () => {
+ const f=overview(),flight=f.load(),data=f.data(),target=data.members.find(m=>m.id!=='self')
+ f.pending[0].resolve({...data,defaultDiners:['self',target.id]});await flight
+ f.detail(target)
+ f.memberRemoved({familyId:'family-a',memberId:'another'})
+ assert.equal(f.sheetClosing.value,false)
+ f.memberRemoved({familyId:'family-a',memberId:target.id})
+ assert.equal(f.sheetClosing.value,true)
+ assert.equal(f.selectedId.value,'self')
+ assert.ok(f.profile.value.members.every(m=>m.id!==target.id))
+ assert.deepEqual(f.profile.value.defaultDiners,['self'])
+ assert.deepEqual(f.events.at(-1),['discard-invites'])
+ assert.equal(f.toasts[0].title,'已移出家庭')
+ await new Promise(resolve=>setTimeout(resolve,260))
+ assert.equal(f.sheetId.value,'')
+ assert.equal(f.options.at(-1).fresh,true)
+ f.pending.at(-1).resolve(f.profile.value)
+})
 
 test('an empty family offers the existing add-member path only to its current administrator', async () => {
  for(const isOwner of [true,false]){
