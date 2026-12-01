@@ -1,10 +1,12 @@
 """日常参考餐单只接收可核对原文和真实规格，不接收营养或审核结论。"""
 
+import json
 from datetime import date
-from typing import Literal
+from typing import Literal, get_args
 from uuid import UUID
 
-from pydantic import Field, model_validator
+from pydantic import ConfigDict, Field, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from yuxi.services.health_vision_types import HealthDTO
 from yuxi.services.reference_meal_composition import MAX_REFERENCE_DISHES
@@ -19,6 +21,21 @@ REFERENCE_TOOLS = (
 )
 
 REFERENCE_CATALOG_CHAIN_VERSION = 3
+
+REFERENCE_TERMINAL_SAVE_MESSAGE = "本次餐单未生成，请重新安排。"
+
+
+def reference_terminal_save_error(content):
+    """识别服务端已判定不可继续的保存参数错误。"""
+    try:
+        payload = json.loads(content)
+    except (ValueError, TypeError):
+        return False
+    return (
+        isinstance(payload, dict)
+        and payload.get("retryable") is not True
+        and payload.get("error_code") in ("reference_plan_validation_failed", "reference_runtime_invalid")
+    )
 
 
 class ReferenceSelection(HealthDTO):
@@ -62,12 +79,26 @@ class RecipeNutritionHighlight(HealthDTO):
         return self
 
 
+ReferenceAmountUnit = Literal["克", "毫升", "个", "片", "瓣", "根"]
+ReferenceSpoonUnit = Literal[
+    "勺", "大勺", "小勺", "汤勺", "茶勺", "匙", "汤匙", "茶匙", "大匙", "小匙",
+    "tbsp", "tsp", "tablespoon", "tablespoons", "teaspoon", "teaspoons",
+]
+REFERENCE_SPOON_UNITS = frozenset(get_args(ReferenceSpoonUnit))
+
+
 class ReferenceSuggestedAmount(HealthDTO):
-    """按原谱食材位置记录本餐建议，不改写食材与采购规格。"""
+    """按原谱食材位置保存可量化的整菜建议。"""
 
     position: int = Field(ge=0, lt=30, strict=True, description="对应食材列表的从零开始的位置")
     amount: float = Field(gt=0, le=20000, allow_inf_nan=False, strict=True)
-    unit: Literal["克", "毫升", "个", "片", "瓣", "根"]
+    unit: ReferenceAmountUnit
+
+
+class ReferenceSuggestedAmountInput(ReferenceSuggestedAmount):
+    """接纳原谱勺量，核对原谱后才形成正式数字建议。"""
+
+    unit: ReferenceAmountUnit | SkipJsonSchema[ReferenceSpoonUnit]
 
 
 class ReferenceServingShare(HealthDTO):
@@ -78,43 +109,55 @@ class ReferenceServingShare(HealthDTO):
 
 
 class ReferenceMemberServing(HealthDTO):
-    """本菜一位实际就餐者的建议熟重、分餐说明和原料分配。"""
+    """本菜一位实际就餐者的建议可食熟重。"""
 
     member_id: UUID
     cooked_grams: float = Field(gt=0, le=20000, allow_inf_nan=False, strict=True)
-    description: str = Field(min_length=2, max_length=240)
-    ingredient_amounts: list[ReferenceSuggestedAmount] = Field(min_length=1, max_length=30)
-
-    @model_validator(mode="after")
-    def unique_ingredients(self):
-        """每位成员的同一原料只能分配一次。"""
-        if len({item.position for item in self.ingredient_amounts}) != len(self.ingredient_amounts):
-            raise ValueError("个人食材位置不能重复")
-        if not self.description.strip():
-            raise ValueError("分餐说明不能为空")
-        return self
 
 
 class ReferenceServingSuggestion(HealthDTO):
-    """家庭烹饪用量与可选个人分菜比例。"""
+    """整菜数字建议可缺省，份量保存要求逐人熟食克数。"""
 
-    ingredient_amounts: list[ReferenceSuggestedAmount] = Field(min_length=1, max_length=30)
-    shares: list[ReferenceServingShare] = Field(default_factory=list, max_length=20)
-    members: list[ReferenceMemberServing] = Field(default_factory=list, max_length=20)
+    model_config = ConfigDict(json_schema_extra={"required": ["members"]})
 
-    @model_validator(mode="after")
-    def validate_positions_and_shares(self):
-        """一个原谱位置只能给一个用量，分菜比例必须合计百分之百。"""
-        if len({item.position for item in self.ingredient_amounts}) != len(self.ingredient_amounts):
+    ingredient_amounts: list[ReferenceSuggestedAmount] = Field(default_factory=list, max_length=30)
+    shares: SkipJsonSchema[list[ReferenceServingShare]] = Field(default_factory=list, max_length=20)
+    members: list[ReferenceMemberServing] = Field(
+        default_factory=list, max_length=20, json_schema_extra={"minItems": 1},
+        description="新保存必填，每位实际就餐者各一项",
+    )
+
+    @field_validator("ingredient_amounts")
+    @classmethod
+    def unique_positions(cls, amounts):
+        """一个原谱位置只允许提交一次用量。"""
+        if len({item.position for item in amounts}) != len(amounts):
             raise ValueError("同一食材位置不能重复给出用量")
-        if len({item.member_id for item in self.members}) != len(self.members):
+        return amounts
+
+    @field_validator("members")
+    @classmethod
+    def unique_members(cls, members):
+        """成员只能登记一次。"""
+        if len({item.member_id for item in members}) != len(members):
             raise ValueError("份量规划成员不能重复")
-        if self.shares and (
-            len({item.member_id for item in self.shares}) != len(self.shares)
-            or sum(item.percent for item in self.shares) != 100
+        return members
+
+    @field_validator("shares")
+    @classmethod
+    def validate_legacy_shares(cls, shares):
+        """仅为旧结构保留分菜比例校验。"""
+        if shares and (
+            len({item.member_id for item in shares}) != len(shares) or sum(item.percent for item in shares) != 100
         ):
             raise ValueError("分菜成员不能重复，比例合计必须为100%")
-        return self
+        return shares
+
+
+class ReferenceServingInput(ReferenceServingSuggestion):
+    """首轮和修正都用此类型接收建议，保存前核对并去除原谱勺量。"""
+
+    ingredient_amounts: list[ReferenceSuggestedAmountInput] = Field(default_factory=list, max_length=30)
 
 
 class ReferenceDishAssignment(HealthDTO):
@@ -149,7 +192,7 @@ class ReferenceDish(ReferenceDishAssignment):
         default=None, ge=1, le=1440, strict=True, description="预计总制作分钟数，包含备菜；按原文步骤估算，不是商品事实"
     )
     nutrition_highlights: list[RecipeNutritionHighlight] = Field(default_factory=list, max_length=8)
-    serving_suggestion: ReferenceServingSuggestion | None = None
+    serving_suggestion: ReferenceServingInput | None = None
 
 
 class ReferenceMeal(HealthDTO):

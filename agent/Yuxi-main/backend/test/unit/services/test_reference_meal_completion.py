@@ -34,16 +34,20 @@ from yuxi.services.reference_cooking_water import cooking_water
 from yuxi.services.recipe_translation_service import checked_chinese_display
 from yuxi.services.reference_meal_plan_types import (
     REFERENCE_CATALOG_CHAIN_VERSION,
+    REFERENCE_TERMINAL_SAVE_MESSAGE,
     REFERENCE_TOOLS,
     ReferenceMeal,
     ReferencePlanDraft,
     ReferencePurchaseGap,
     ReferencePurchaseItem,
+    reference_terminal_save_error,
 )
 from yuxi.services.reference_meal_composition import REFERENCE_MEAL_POLICY_VERSION
 from yuxi.services.reference_meal_selection_service import (
-    ReferenceOptionSelection, ReferenceOptionTranslationCorrection, ReferenceReadSelection, ReferenceTranslationCorrection,
+    ReferenceOptionSelection, ReferenceOptionTranslationCorrection, ReferenceReadSelection, ReferenceServingCorrection,
+    ReferenceTranslationCorrection,
 )
+from yuxi.services.reference_serving import ReferenceServingError
 from yuxi.services.reference_recipe_matching import (
     ingredient_food,
     ingredient_food_for_products,
@@ -98,6 +102,10 @@ def selected_tool():
         "ReferenceTranslationCorrection": ReferenceTranslationCorrection,
         "ReferenceOptionSelection": ReferenceOptionSelection,
         "ReferenceOptionTranslationCorrection": ReferenceOptionTranslationCorrection,
+        "ReferenceServingCorrection": ReferenceServingCorrection,
+        "ReferenceServingError": ReferenceServingError,
+        "REFERENCE_TERMINAL_SAVE_MESSAGE": REFERENCE_TERMINAL_SAVE_MESSAGE,
+        "reference_terminal_save_error": reference_terminal_save_error,
         "REFERENCE_TOOLS": REFERENCE_TOOLS,
         "BATCH_REFERENCE_MEAL_POLICY_VERSIONS": (1, 2),
         "AIMessage": AIMessage,
@@ -116,6 +124,8 @@ def selected_tool():
             "_reference_save_failure_index",
             "reference_save_error_group",
             "_reference_save_validation_error",
+            "reference_serving_validation_issues",
+            "reference_correction_source",
             "reference_coverage_feedback",
         ],
         namespace,
@@ -306,7 +316,7 @@ async def test_legacy_missing_gap_is_rejected_as_removed_mode_without_side_effec
 def test_tool_json_schema_has_no_legacy_free_form_fields(selected_tool):
     """供应商看到的 schema 本身不暴露 meals、ingredient_refs 或 purchase_gaps。"""
     properties = selected_tool.tool.tool_call_schema.model_json_schema()["properties"]
-    assert set(properties) == {"read_selection", "translation_correction"}
+    assert set(properties) == {"read_selection", "translation_correction", "serving_correction"}
     rendered = json.dumps(properties, ensure_ascii=False)
     assert "ingredient_refs" not in rendered and '"purchase_gaps"' not in rendered
 

@@ -2,6 +2,7 @@
 
 import json
 from dataclasses import dataclass
+from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
@@ -16,6 +17,9 @@ from pydantic import Field, ValidationError
 from yuxi.agents.buildin.health_meal_planner.graph import MealPlanResultMiddleware
 from yuxi.agents.toolkits.meal_planner import (
     ReferencePlanToolInput,
+    ReferenceRecipeSearch,
+    _reference_save_validation_error,
+    search_reference_recipes,
     read_reference_recipe,
     reference_quote_failure_index,
     reference_save_failure_index,
@@ -23,6 +27,7 @@ from yuxi.agents.toolkits.meal_planner import (
 )
 from yuxi.services import health_meal_plan_service, reference_meal_plan_service, reference_meal_selection_service
 from yuxi.services.health_vision_types import HealthVisionError
+from yuxi.services.reference_serving import ReferenceServingError
 from yuxi.services.reference_meal_plan_types import REFERENCE_TOOLS, ReferencePlanDraft
 from yuxi.services.reference_meal_selection_service import apply_reference_translation_correction
 
@@ -597,3 +602,227 @@ async def test_real_middleware_stops_reused_save_call_ids_before_another_service
     before_tools = scenario in {"duplicate_before", "empty_call_id"}
     assert len(model.observed_feedback) == (0 if before_tools else 1)
     assert model.generated_count == (1 if before_tools else 2)
+
+
+def single_diner_serving():
+    """使用模拟份量数据，不读真实用户档案。"""
+    return {"members": [{"member_id": "00000000-0000-4000-8000-000000000001", "cooked_grams": 110}]}
+
+
+@pytest.mark.asyncio
+async def test_serving_retry_only_updates_six_dish_portions(monkeypatch):
+    """首次漏填六份后只修正份量，保留菜位、制作时间和采购。"""
+    context = SaveContext()
+    original = read_selection()
+    for meal in original["meals"]:
+        dish = meal["dishes"][0]
+        meal["dishes"].append({**dish, "file_id": dish["file_id"] + "-2", "cooking_minutes": 25})
+    amounts = [{"position": 0, "amount": 100, "unit": "克"}]
+    for meal in original["meals"]:
+        meal["dishes"][0]["serving_suggestion"] = {"ingredient_amounts": amounts}
+    issues = [{"meal_index": meal, "dish_index": dish, "field": "members"} for meal in range(3) for dish in range(2)]
+    patches = [
+        {"meal_index": i["meal_index"], "dish_index": i["dish_index"], "serving_suggestion": single_diner_serving()}
+        for i in issues
+    ]
+    messages = [
+        HumanMessage("合成三餐", additional_kwargs={"health_request_id": context.request_id}),
+        declared("first", {"read_selection": original}),
+    ]
+    assemble = AsyncMock(side_effect=lambda context, draft, **kwargs: draft)
+    saved = AsyncMock(side_effect=[ReferenceServingError(issues), {"preview_id": "synthetic-preview"}])
+    monkeypatch.setattr(reference_meal_selection_service, "assemble_reference_selection", assemble)
+    monkeypatch.setattr(reference_meal_plan_service, "save_reference_plan", saved)
+    first = ToolRuntime({"messages": messages}, context, {}, lambda _: None, "first", None)
+    rejected = await save_reference_meal_plan.coroutine(runtime=first, read_selection=original)
+    assert json.loads(rejected.content)["issues"] == issues
+    messages.extend([rejected, declared("repair", {"serving_correction": patches})])
+    retry = ToolRuntime({"messages": messages}, context, {}, lambda _: None, "repair", None)
+    with pytest.raises(HealthVisionError, match="reference_save_correction_exhausted"):
+        await save_reference_meal_plan.coroutine(runtime=retry, read_selection=original)
+    assert saved.await_count == 1
+    assert await save_reference_meal_plan.coroutine(runtime=retry, serving_correction=patches) == {
+        "preview_id": "synthetic-preview"
+    }
+    result = saved.await_args.args[1]
+    assert result["product_matches"] == original["product_matches"]
+    for before, after in zip(original["meals"], result["meals"], strict=True):
+        for previous, repaired in zip(before["dishes"], after["dishes"], strict=True):
+            assert repaired["file_id"] == previous["file_id"]
+            assert repaired["cooking_minutes"] == previous["cooking_minutes"]
+            assert repaired["serving_suggestion"]["members"] == single_diner_serving()["members"]
+            assert repaired["serving_suggestion"]["ingredient_amounts"] == previous.get(
+                "serving_suggestion", {}
+            ).get("ingredient_amounts", [])
+
+
+@pytest.mark.parametrize("wrong_level", [False, True])
+def test_only_structural_serving_errors_allow_portion_retry(wrong_level):
+    context = SaveContext()
+    selected = read_selection()
+    selected["meals"][0]["dishes"][0]["serving_suggestion"] = {"members": ["invalid"]}
+    if wrong_level:
+        selected["meals"][0]["cooking_minutes"] = 15
+    with pytest.raises(ValidationError) as error:
+        runtime = ToolRuntime({"messages": []}, context, {}, lambda _: None, "save", None)
+        ReferencePlanToolInput.model_validate({"runtime": runtime, "read_selection": selected})
+    result = json.loads(_reference_save_validation_error(error.value))
+    assert result["retryable"] is not wrong_level
+    if not wrong_level:
+        assert result["issues"] == [{"meal_index": 0, "dish_index": 0, "field": "members[0]"}]
+    else:
+        assert result["error_code"] == "reference_plan_validation_failed"
+
+
+@pytest.mark.asyncio
+async def test_reference_publication_does_not_turn_terminal_save_into_purchase_question(monkeypatch):
+    context = SaveContext()
+    failure_payload = {
+        "error_code": "reference_plan_validation_failed",
+        "retryable": False,
+        "failure_kind": "meal_level_cooking_minutes",
+    }
+    message = failure("bad-save", **failure_payload)
+    replies = [
+        HumanMessage("合成餐单", additional_kwargs={"health_request_id": context.request_id}),
+        declared("bad-save", {"read_selection": read_selection()}),
+        message,
+    ]
+    with pytest.raises(HealthVisionError, match="reference_save_correction_exhausted"):
+        reference_save_failure_index(replies, context.request_id)
+
+    run = SimpleNamespace(
+        id="synthetic-run", request_id=context.request_id, conversation_id="dialog", uid=context.uid, status="running"
+    )
+    audit = SimpleNamespace(request_id=run.request_id, conversation_id=run.conversation_id,
+                            execution_status="failed", extra_metadata={"tool_name": "save_reference_meal_plan"},
+                            content=message.content)
+    monkeypatch.setattr(reference_meal_plan_service, "bound_reference_context", AsyncMock(return_value={}))
+    monkeypatch.setattr(
+        reference_meal_plan_service.ToolMessageAuditRepository, "list_for_run", AsyncMock(return_value=[audit])
+    )
+    answer = SimpleNamespace(questions=["是否自备"], candidate_meals=[])
+    with pytest.raises(HealthVisionError, match="reference_save_correction_exhausted"):
+        await reference_meal_plan_service.reference_answer_in_session(None, run, object(), answer)
+    run.status = "completed"
+    assert await reference_meal_plan_service.reference_answer_in_session(None, run, object(), answer) == {
+        "status": "needs_input", "questions": ["是否自备"],
+    }
+
+
+@pytest.mark.asyncio
+async def test_daily_search_ignores_obsolete_market_only_flag(monkeypatch):
+    search = AsyncMock(return_value={"items": []})
+    monkeypatch.setattr(reference_meal_plan_service, "search_reference_recipes", search)
+    context = SaveContext()
+    runtime = ToolRuntime({"messages": []}, context, {}, lambda _: None, "search", None)
+    assert "market_only" not in ReferenceRecipeSearch.model_json_schema()["properties"]
+    await search_reference_recipes.coroutine(runtime=runtime, query="合成菜", market_only=True)
+    search.assert_awaited_once_with(context, "合成菜")
+
+
+def test_save_tool_schema_requires_each_dish_to_include_member_servings():
+    schemas = ReferencePlanToolInput.model_json_schema()["$defs"]
+    for name in ("ReferenceReadDish", "ReferenceOptionDish"):
+        assert "serving_suggestion" in schemas[name]["required"]
+    servings = schemas["ReferenceServingInput"]
+    assert "members" in servings["required"]
+    assert servings["properties"]["members"]["minItems"] == 1
+    assert "shares" not in servings["properties"]
+    assert "ingredient_amounts" not in servings["required"]
+    assert set(schemas["ReferenceMemberServing"]["properties"]) == {"member_id", "cooked_grams"}
+    unit = schemas["ReferenceSuggestedAmountInput"]["properties"]["unit"]
+    assert unit["enum"] == ["克", "毫升", "个", "片", "瓣", "根"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("serving_first", [True, False])
+async def test_scoped_serving_and_translation_repairs_keep_each_others_changes(monkeypatch, serving_first):
+    context = SaveContext()
+    original = read_selection()
+    for meal in original["meals"]:
+        if meal["meal_type"] != "lunch":
+            meal["dishes"][0]["serving_suggestion"] = single_diner_serving()
+    issues = [{"meal_index": 1, "dish_index": 0, "field": "members"}]
+    operations = [
+        ("serving_correction", [{"meal_index": 1, "dish_index": 0, "serving_suggestion": single_diner_serving()}],
+         ReferenceServingError(issues)),
+        ("translation_correction", [translation_patch()],
+         HealthVisionError("recipe_translation_invalid", "合成译文错误", 422)),
+    ]
+    if not serving_first:
+        operations.reverse()
+    save = AsyncMock(side_effect=[operations[0][2], operations[1][2], {"preview_id": "synthetic-preview"}])
+    monkeypatch.setattr(reference_meal_plan_service, "save_reference_plan", save)
+    monkeypatch.setattr(
+        reference_meal_selection_service, "assemble_reference_selection",
+        AsyncMock(side_effect=lambda context, draft, **kwargs: draft),
+    )
+    messages = [HumanMessage("合成三餐", additional_kwargs={"health_request_id": context.request_id})]
+    payloads = [{"read_selection": original}, *[{name: value} for name, value, _ in operations]]
+    for index, payload in enumerate(payloads):
+        call_id = f"call-{index}"
+        messages.append(declared(call_id, payload))
+        runtime = ToolRuntime({"messages": messages}, context, {}, lambda _: None, call_id, None)
+        result = await save_reference_meal_plan.coroutine(runtime=runtime, **payload)
+        if index < len(operations):
+            assert json.loads(result.content)["error_code"] == operations[index][2].code
+            messages.append(result)
+    assert result == {"preview_id": "synthetic-preview"}
+    selection = save.await_args.args[1]
+    dish = selection["meals"][1]["dishes"][0]
+    display = translation_patch()["display_zh"]
+    assert {field: dish["display_zh"][field] for field in display} == display
+    assert dish["serving_suggestion"]["members"] == single_diner_serving()["members"]
+    assert dish["cooking_minutes"] == 15
+    assert selection["product_matches"] == original["product_matches"]
+
+
+
+def test_save_feedback_names_invalid_unit_and_patches_only_whole_dish_amounts():
+    selected = read_selection()
+    for meal in selected["meals"]:
+        meal["dishes"][0]["serving_suggestion"] = single_diner_serving()
+    dish = selected["meals"][1]["dishes"][0]
+    dish["serving_suggestion"] = {
+        **single_diner_serving(),
+        "ingredient_amounts": [{"position": 0, "amount": 1, "unit": "勺"}],
+    }
+    runtime = ToolRuntime({"messages": []}, SaveContext(), {}, lambda _: None, "save", None)
+    raw = ReferencePlanToolInput.model_validate({"runtime": runtime, "read_selection": selected})
+    assert raw.read_selection.meals[1].dishes[0].serving_suggestion.ingredient_amounts[0].unit == "勺"
+
+    dish["serving_suggestion"]["ingredient_amounts"][0]["unit"] = "杯"
+    with pytest.raises(ValidationError) as error:
+        ReferencePlanToolInput.model_validate({"runtime": runtime, "read_selection": selected})
+    result = json.loads(_reference_save_validation_error(error.value))
+    issues = [{"meal_index": 1, "dish_index": 0, "field": "ingredient_amounts[0].unit"}]
+    assert result["issues"] == issues
+    patches = [{"meal_index": 1, "dish_index": 0, "serving_suggestion": {"ingredient_amounts": []}}]
+    fixed = reference_meal_selection_service.apply_reference_serving_correction(selected, patches, issues)
+    suggestion = fixed["meals"][1]["dishes"][0]["serving_suggestion"]
+    assert suggestion["members"] == single_diner_serving()["members"]
+    assert suggestion["ingredient_amounts"] == []
+    patches[0]["serving_suggestion"].update(single_diner_serving())
+    with pytest.raises(ValueError, match="本轮报错的份量字段"):
+        reference_meal_selection_service.apply_reference_serving_correction(selected, patches, issues)
+
+
+def test_one_serving_patch_covers_invalid_grams_and_other_missing_dish_servings():
+    selected = read_selection()
+    selected["meals"][0]["dishes"][0]["serving_suggestion"] = single_diner_serving()
+    selected["meals"][0]["dishes"][0]["serving_suggestion"]["members"][0]["cooked_grams"] = 0
+    selected["meals"][2]["dishes"][0]["serving_suggestion"] = single_diner_serving()
+    runtime = ToolRuntime({"messages": []}, SaveContext(), {}, lambda _: None, "save", None)
+    with pytest.raises(ValidationError) as error:
+        ReferencePlanToolInput.model_validate({"runtime": runtime, "read_selection": selected})
+    issues = json.loads(_reference_save_validation_error(error.value))["issues"]
+    assert reference_meal_selection_service.serving_correction_issues(selected, issues) == [
+        {"meal_index": 0, "dish_index": 0, "field": "members[0].cooked_grams"},
+        {"meal_index": 1, "dish_index": 0, "field": "members"},
+    ]
+    patches = [
+        {"meal_index": i, "dish_index": 0, "serving_suggestion": single_diner_serving()} for i in range(2)
+    ]
+    fixed = reference_meal_selection_service.apply_reference_serving_correction(selected, patches, issues)
+    assert [m["dishes"][0]["serving_suggestion"]["members"][0]["cooked_grams"] for m in fixed["meals"]] == [110] * 3

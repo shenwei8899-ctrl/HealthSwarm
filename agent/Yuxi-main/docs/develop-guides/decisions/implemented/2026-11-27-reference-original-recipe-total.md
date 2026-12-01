@@ -10,13 +10,13 @@ Owner：backend/package/yuxi/services/reference_serving_nutrition.py
 
 ## 决策
 
-展示与营养口径取代[逐人份量与营养回读](../implemented/2026-11-27-reference-member-servings.md)的对应部分，成员身份和原料分配守恒约束保留。
+展示与营养口径取代[逐人份量与营养回读](../implemented/2026-11-27-reference-member-servings.md)的展示和营养决策。新餐单的逐人份量仅保存成员身份与建议熟食克数。
 
 ### 实现方案
 
 菜品详情通过成员卡展示姓名、建议熟食克数及估算提示；食材展示工具沿用原食谱及中文助译，保留商品关联。参考菜品移除每百克摘要和个人营养切换，整道菜组件只读取带原食谱用量依据的总营养，未知项和真实零值由展示工具分别处理。
 
-营养计算由参考营养 service 拥有：通过当前目录编号和文档指纹关联已发布配方，按配方原料克数与当前有效的已发布食品数据计算，不使用模型建议用量或建议熟重缩放。新总量带有 `quantity_basis: source_recipe`。历史快照不重写，缺少该依据的旧总量不显示成原食谱总量；缺失项保留未知，真实零值正常显示。个人原料分配继续供已有份量校验使用。
+营养计算由参考营养 service 拥有：通过当前目录编号和文档指纹关联已发布配方，按配方原料克数与当前有效的已发布食品数据计算，不使用模型建议用量或建议熟重缩放。新总量带有 `quantity_basis: source_recipe`。历史快照不重写，缺少该依据的旧总量不显示成原食谱总量；缺失项保留未知，真实零值正常显示。
 
 ## 替代方案
 
@@ -33,7 +33,7 @@ Owner：backend/package/yuxi/services/reference_serving_nutrition.py
 | 页面只呈现确认的三类信息 | 原料分配、计划量或每百克摘要残留 | 菜品组件与展示工具 | `node --test --test-concurrency=1 tests/reference-serving.test.mjs tests/dish-presentation-merge.test.mjs tests/reference-meal-plan.test.mjs tests/dish-nutrition.test.mjs tests/meal-detail-sheet.test.mjs`，88 项通过；小程序构建通过 | 旧快照、错口径、缺失、真实零值 | Passed |
 | 总营养对应原食谱数量 | 计划用量或熟重影响原食谱总量 | reference_serving_nutrition | `pytest test/unit/services/test_reference_serving.py test/unit/middlewares/test_reference_meal_finalization.py`，104 项通过；参考餐单保存回读与原谱营养 PG/HTTP 定向用例 4 项通过 | 原谱 250/400 克得到 580 千卡，计划 100/200 克的 240 千卡不被采用；食品及配方来源分别失效，归档 JSON 和 HTTP 保留标记与旧值 | Passed |
 
-旧能力不存在：参考营养选项构造函数、每百克和个人营养计算、切换状态及按钮没有运行时消费者；成员卡不输出原料描述，食材展示工具不追加计划量。正式餐单的每百克卡继续由原消费者使用。原始份量分配仍参与成员及总量校验；既有快照字段保留，无新依赖、配置或 schema 变更。
+旧能力不存在：参考营养选项构造函数、每百克和个人营养计算、切换状态及按钮没有运行时消费者；成员卡不输出原料描述，食材展示工具不追加计划量。正式餐单的每百克卡继续由原消费者使用。既有快照保留，无新依赖、配置或数据库 schema 变更。
 
 重新引入条件：只有新增明确的用户需求，并同时定义用量依据、旧快照兼容方式及独立数值用例时，才增加其他展示口径。
 

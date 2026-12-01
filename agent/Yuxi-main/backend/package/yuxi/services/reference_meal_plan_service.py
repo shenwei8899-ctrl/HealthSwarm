@@ -18,6 +18,7 @@ from yuxi.services.health_nutrition_service import input_fingerprint
 from yuxi.services.health_vision_service import health_vision_service
 from yuxi.services.health_vision_types import HealthVisionError, NUTRIENTS
 from yuxi.services.miniapp_profile_types import require_complete_planning_profiles
+from yuxi.services.reference_serving import ReferenceServingError, checked_member_servings, normalize_reference_serving
 from yuxi.services.reference_cooking_water import cooking_water
 from yuxi.services.reference_catalog_recipe import (
     CATALOG_PREFIX,
@@ -388,7 +389,7 @@ async def find_reference_products(context, category_codes=None):
 
 
 async def search_reference_recipes(context, query, *, market_only=False):
-    """按用餐意图召回候选，旧任务保留原商城排序。"""
+    """按用餐意图召回候选；旧调用的全量商城标记不改变匹配流程。"""
     batch = isinstance(query, list)
     queries = query if batch else [query]
     if (
@@ -423,7 +424,7 @@ async def search_reference_recipes(context, query, *, market_only=False):
             unique_reference_candidates,
         )
 
-        selection = current["selection"]
+        selection = {key: value for key, value in current["selection"].items() if key != "market_only"}
         history = await reference_history(session, selection, run_id=run.id)
         variety = variety_context(history, selection, current["members"])
         food_restrictions = await resolve_reference_food_restrictions(current["members"])
@@ -441,19 +442,12 @@ async def search_reference_recipes(context, query, *, market_only=False):
             previous = await tool_payloads(session, run, "search_reference_recipes")
             if len(previous) >= (1 if use_catalog else MAX_REFERENCE_SEARCHES):
                 raise HealthVisionError("reference_search_exhausted", "本轮菜谱检索次数已用完", 422)
-            market_only = bool(
-                selection.get("market_only")
-                or (use_catalog and market_only)
-                or any(r.get("market_only") for r in previous)
-            )
-            if market_only:
-                selection = {**selection, "market_only": True}
             searched = {normalize_reference_query(q) for receipt in previous for q in receipt.get("queries", [])}
             fresh = list(dict.fromkeys(normalize_reference_query(q) for q in queries))
             fresh = [q for q in fresh if q not in searched]
             menus = await current_reference_menus(session, selection)
             catalog_options = {}
-            if use_catalog or market_only:
+            if use_catalog:
                 catalog_options = {
                     "use_catalog": use_catalog,
                     "products": eligible_reference_skus((await current_catalog())["items"], food_restrictions),
@@ -474,7 +468,6 @@ async def search_reference_recipes(context, query, *, market_only=False):
                 "scope": "reference_recipe_search",
                 "status": "ok",
                 "queries": sorted(searched) + fresh,
-                **({"market_only": True} if market_only else {}),
                 **result,
             }
         products = eligible_reference_skus(products, food_restrictions)
@@ -729,11 +722,12 @@ def checked_reference_meals(
     """核对原文和限制；新发布须有译文，历史浏览可单独隐藏缺译内容。"""
     result = []
     translation_errors = []
+    serving_issues = []
     restrictions = reference_member_restrictions(members, food_restrictions)
     member_names = {str(member["id"]): member["name"] for member in members if member.get("id")}
-    for meal in draft.meals:
+    for meal_index, meal in enumerate(draft.meals):
         dishes = []
-        for dish in meal.dishes:
+        for dish_index, dish in enumerate(meal.dishes):
             doc = documents.get((dish.file_id, dish.chunk_id))
             if doc is None:
                 raise HealthVisionError("reference_receipt_invalid", "餐单使用了本 Run 未打开的菜谱", 409)
@@ -775,38 +769,47 @@ def checked_reference_meals(
                 for mid in other.alternative_for
             }
             diners = set(map(str, dish.alternative_for)) if dish.alternative_for else member_names.keys() - alternatives
-            from yuxi.services.reference_serving import checked_member_servings
-
-            member_servings = checked_member_servings(
-                dish.serving_suggestion,
-                diners,
-                member_names,
-                required=require_servings and bool(doc.get("recipe_id")),
-                ingredient_labels=parsed.ingredients,
-            )
-            if dish.serving_suggestion is not None:
-                suggestion = dish.serving_suggestion
-                excluded = {"display_zh", "alternative_for", "replaces_file_id"}
-                if not doc.get("recipe_id") or any(
-                    item.position >= len(parsed.ingredients) for item in suggestion.ingredient_amounts
-                ):
-                    raise HealthVisionError("reference_amounts_invalid", "建议用量须对应所选数据库菜谱的原食材", 422)
-                alternatives = {
-                    str(mid)
-                    for other in meal.dishes
-                    if other.replaces_file_id == dish.file_id
-                    for mid in other.alternative_for
-                }
-                diners = (
-                    set(map(str, dish.alternative_for)) if dish.alternative_for else member_names.keys() - alternatives
+            if require_servings and (not diners or not diners <= member_names.keys()):
+                raise HealthVisionError(
+                    "reference_meal_incomplete", "替代菜须对应本餐成员，且共用菜至少保留一位就餐成员", 422
                 )
-                if suggestion.shares and {str(share.member_id) for share in suggestion.shares} != diners:
-                    raise HealthVisionError("reference_amounts_invalid", "分菜成员须与本菜实际用餐成员一致", 422)
+            suggestion = dish.serving_suggestion
+            dish_issues = []
+            try:
+                suggestion = normalize_reference_serving(suggestion, parsed.ingredients, meal_index, dish_index)
+            except ReferenceServingError as error:
+                if not require_servings:
+                    raise
+                dish_issues.extend(error.issues)
+            try:
+                member_servings = checked_member_servings(suggestion, diners, member_names, required=require_servings)
+                if suggestion and suggestion.shares and (
+                    require_servings or {str(share.member_id) for share in suggestion.shares} != diners
+                ):
+                    raise HealthVisionError("reference_amounts_invalid", "请按成员填写份量，不提交分菜百分比", 422)
+            except HealthVisionError as error:
+                if not require_servings:
+                    raise
+                dish_issues.append({
+                    "meal_index": meal_index, "dish_index": dish_index, "field": "members", "message": error.message,
+                })
+            if dish_issues:
+                serving_issues.extend(dish_issues)
+                continue
+
+            serving_fields = {}
+            if suggestion is not None:
+                serving_fields["serving_suggestion"] = suggestion.model_dump(
+                    mode="json", exclude=set() if suggestion.shares else {"shares"}
+                )
                 amounts = "、".join(
                     f"〔{parsed.ingredients[item.position]}〕约{item.amount:g}{item.unit}"
                     for item in sorted(suggestion.ingredient_amounts, key=lambda item: item.position)
                 )
-                portion_note = f"{len(diners)}人份建议用量（估算）：{amounts}。未列食材请按原方和口味调整。"
+                portion_note = (
+                    f"{len(diners)}人份建议用量（估算）：{amounts}。未列食材请按原方和口味调整。"
+                    if amounts else "用量参考原菜谱。"
+                )
                 if suggestion.shares:
                     portion_note += (
                         "分菜参考："
@@ -815,11 +818,12 @@ def checked_reference_meals(
                         )
                         + "。"
                     )
-            else:
-                excluded = {"display_zh", "alternative_for", "replaces_file_id", "serving_suggestion"}
             dishes.append(
                 {
-                    **dish.model_dump(mode="json", exclude=excluded),
+                    **dish.model_dump(
+                        mode="json", exclude={"display_zh", "alternative_for", "replaces_file_id", "serving_suggestion"}
+                    ),
+                    **serving_fields,
                     **(
                         dish.model_dump(mode="json", include={"alternative_for", "replaces_file_id"})
                         if dish.alternative_for
@@ -836,6 +840,8 @@ def checked_reference_meals(
                 }
             )
         result.append({"meal_type": meal.meal_type, "dishes": dishes})
+    if serving_issues:
+        raise ReferenceServingError(serving_issues)
     if translation_errors:
         raise HealthVisionError("recipe_translation_invalid", "；".join(translation_errors), 422)
     return sorted(result, key=lambda m: ("breakfast", "lunch", "dinner").index(m["meal_type"]))
@@ -1071,7 +1077,7 @@ async def save_reference_plan(context, draft):
             documents,
             current["members"],
             food_restrictions=food_restrictions,
-            require_servings=binding.initial_planner_selection.get("use_catalog", False),
+            require_servings=True,
         )
         for meal in draft.meals:
             for dish in meal.dishes:
@@ -1192,33 +1198,6 @@ async def save_reference_plan(context, draft):
             ):
                 raise HealthVisionError("reference_ingredient_mismatch", "菜谱食材与所选商城商品名称不相符", 422)
             items.append({**reference_product(sku, requested.quantity), "ingredient_refs": requested.ingredient_refs})
-        searches = (
-            await tool_payloads(session, run, "search_reference_recipes")
-            if binding.initial_planner_selection.get("use_catalog")
-            else []
-        )
-        if current["selection"].get("market_only") or any(search.get("market_only") for search in searches):
-            stocked = {
-                ref
-                for product in product_matches
-                if any(
-                    sku.get("sale_status") == "available" and int(sku.get("available_quantity") or 0) > 0
-                    for sku in product.get("skus", [])
-                )
-                for ref in product["ingredient_refs"]
-            }
-            required = {
-                ingredient
-                for meal in meals
-                for dish in meal["dishes"]
-                for ingredient in dish["ingredients"]
-                if not (cooking_water(ingredient) or optional_reference_ingredient(ingredient))
-            }
-            if required - stocked:
-                raise HealthVisionError(
-                    "reference_market_supply_incomplete", "商城未能买齐必需食材，请换菜或允许自备", 422
-                )
-
         for meal in meals:
             for dish in meal["dishes"]:
                 document = documents[dish["file_id"], dish["chunk_id"]]
@@ -1542,6 +1521,23 @@ async def reference_answer_in_session(session, run, binding, answer, *, history_
             current, receipts[-1], [meal.model_dump(mode="json") for meal in answer.candidate_meals]
         )
     if answer.questions:
+        if run.status == "running" and not history_view:
+            from yuxi.services.reference_meal_plan_types import (
+                REFERENCE_TERMINAL_SAVE_MESSAGE,
+                reference_terminal_save_error,
+            )
+
+            saves = [
+                audit for audit in await ToolMessageAuditRepository(session).list_for_run(run.id)
+                if (audit.extra_metadata or {}).get("tool_name") == "save_reference_meal_plan"
+                and audit.request_id == run.request_id and audit.conversation_id == run.conversation_id
+                and audit.execution_status in ("completed", "failed")
+            ]
+            if (
+                saves and all(audit.execution_status == "failed" for audit in saves)
+                and reference_terminal_save_error(saves[-1].content)
+            ):
+                raise HealthVisionError("reference_save_correction_exhausted", REFERENCE_TERMINAL_SAVE_MESSAGE, 422)
         return {"status": "needs_input", "questions": answer.questions}
     result = await reference_result_in_session(session, run, binding, answer.preview_id, history_view=history_view)
     receipts = await tool_payloads(session, run, "save_reference_meal_plan")
