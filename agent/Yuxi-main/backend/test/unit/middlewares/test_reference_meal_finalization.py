@@ -19,7 +19,11 @@ from langgraph.stream.transformers import CustomTransformer
 from pydantic import Field
 
 from test.unit.middlewares.test_health_final_answer import ControlledStreamModel, usage
-from yuxi.agents.buildin.health_meal_planner.graph import HealthAuthorizationMiddleware, MealPlanResultMiddleware
+from yuxi.agents.buildin.health_meal_planner.graph import (
+    HealthAuthorizationMiddleware,
+    MealPlanResultMiddleware,
+    ReferenceContextMiddleware,
+)
 from yuxi.agents.toolkits import meal_planner
 from yuxi.models.chat import ChatCompletionsAdapter
 from yuxi.services import health_meal_plan_service, reference_meal_plan_service, reference_meal_selection_service
@@ -762,6 +766,78 @@ async def test_empty_parameters_recover_on_next_real_node_with_audit_authorizati
         assert len([message for message in tools if message.status == "success"]) == 1
     else:
         assert services.saved.await_count == (2 if scenario == "quote_repeat" else 1 if quote_case else 0)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("diners", [1, 2])
+@pytest.mark.parametrize("repair", [False, True])
+async def test_reference_replacement_schema_reaches_actual_model_wire(diners, repair):
+    participant_ids = [PREVIEW, OTHER_PREVIEW][:diners]
+    messages = [
+        human(),
+        receipt(
+            name="get_reference_plan_context",
+            content=json.dumps({"selection": {"participant_ids": participant_ids}}),
+        ),
+        receipt(name="find_reference_products", content="{}"),
+    ]
+    if repair:
+        messages.extend([
+            AIMessage(content="", tool_calls=[{
+                "id": "synthetic-call", "name": "save_reference_meal_plan", "args": SAVE_ARGS,
+            }]),
+            receipt(status="error", content=json.dumps({
+                "request_id": "synthetic-request", "error_code": "reference_replacement_invalid", "retryable": True,
+                "issues": [{"meal_index": 0, "dish_index": 0, "field": "replacement"}],
+            })),
+        ])
+    wire_requests = []
+
+    def respond(request):
+        wire_requests.append(json.loads(request.content))
+        return sdk_response({"role": "assistant", "content": "{}"}, "synthetic-completion", 3, 2)
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as client:
+        model = ChatCompletionsAdapter(
+            model="gpt-6.1-sol", api_key="synthetic-key", base_url="https://example.invalid/v1",
+            http_async_client=client, use_responses_api=False, max_retries=0,
+        )
+        request = request_for(messages).override(model=model)
+
+        async def invoke(prepared):
+            bound = prepared.model.bind_tools(
+                prepared.tools, tool_choice=prepared.tool_choice, **prepared.model_settings
+            )
+            return ModelResponse(result=[await bound.ainvoke([prepared.system_message, *prepared.messages])])
+
+        async def result_middleware(prepared):
+            return await MealPlanResultMiddleware().awrap_model_call(prepared, invoke)
+
+        await ReferenceContextMiddleware().awrap_model_call(request, result_middleware)
+    assert len(wire_requests) == 1
+    functions = {item["function"]["name"]: item["function"]["parameters"] for item in wire_requests[0]["tools"]}
+    schema = functions["save_reference_meal_plan"]["properties"]
+    wire = json.dumps(schema)
+    if repair:
+        assert set(functions) == {"save_reference_meal_plan"}
+        assert set(schema) == {"replacement_correction"}
+        item = schema["replacement_correction"]["items"]
+        assert set(item["required"]) == {"meal_index", "dish_index", "replacement"}
+        assert ("target_dish_index" in wire) == (diners == 2)
+        if diners == 1:
+            assert item["properties"]["replacement"]["type"] == "null"
+    else:
+        assert "read_selection" in schema and "recipe_option" in wire and "serving_suggestion" in wire
+        assert ("replacement" in wire) == (diners == 2)
+        assert "alternative_for" not in wire and "replaces_recipe_option" not in wire and "replaces_file_id" not in wire
+        if diners == 2:
+            read = next(item for item in schema["read_selection"]["anyOf"] if item["type"] == "object")
+            dish = read["properties"]["meals"]["items"]["properties"]["dishes"]["items"]
+            relationship = next(
+                item for item in dish["properties"]["replacement"]["anyOf"] if item["type"] == "object"
+            )
+            assert set(relationship["required"]) == {"target_dish_index", "member_ids"}
+    assert meal_planner.save_reference_meal_plan.args_schema is meal_planner.ReferencePlanToolInput
 
 
 @pytest.mark.asyncio

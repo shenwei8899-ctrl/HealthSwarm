@@ -13,6 +13,10 @@ from yuxi.agents.buildin.health_consultation.graph import HealthAuthorizationMid
 from yuxi.agents.middlewares import SteerMiddleware, TokenUsageMiddleware
 from yuxi.agents.middlewares.health_memory_context import HealthMemoryContextMiddleware
 from yuxi.agents.toolkits.meal_planner import (
+    ReferenceMultiSaveToolInput,
+    ReferenceReplacementClearToolInput,
+    ReferenceReplacementRepairToolInput,
+    ReferenceSingleSaveToolInput,
     search_meal_plan_recipes,
     preview_meal_plan,
     get_family_plan_context,
@@ -81,7 +85,16 @@ class ReferenceContextMiddleware(AgentMiddleware):
                     )
                 )
             successful = [m for m in current[start + 1 :] if isinstance(m, ToolMessage) and m.status == "success"]
-            context = json.loads(receipts[-1].content)
+            context = json.loads(next(message.content for message in reversed(receipts) if message.status == "success"))
+            participant_ids = context.get("selection", {}).get("participant_ids", [])
+            save_schema = ReferenceMultiSaveToolInput if len(participant_ids) > 1 else ReferenceSingleSaveToolInput
+            request = request.override(
+                tools=[
+                    tool.model_copy(update={"args_schema": save_schema})
+                    if getattr(tool, "name", None) == "save_reference_meal_plan" else tool
+                    for tool in request.tools
+                ]
+            )
             if context.get("restriction_verification", {}).get("status") == "needs_verification":
                 return await handler(request)
             catalog = context.get("sources", {}).get("recipe_source") == CATALOG_SOURCE
@@ -373,10 +386,16 @@ class MealPlanResultMiddleware(AgentMiddleware):
                         serving_issues = serving_correction_issues(
                             selection, json.loads(messages[save_failure].content)["issues"]
                         )
+                    save_tool = next(tool for tool in request.tools if tool.name == "save_reference_meal_plan")
+                    if save_error_code == "reference_replacement_invalid":
+                        repair_schema = (
+                            ReferenceReplacementRepairToolInput
+                            if save_tool.args_schema is ReferenceMultiSaveToolInput
+                            else ReferenceReplacementClearToolInput
+                        )
+                        save_tool = save_tool.model_copy(update={"args_schema": repair_schema})
                     request = request.override(
-                        tools=[
-                            tool for tool in request.tools if getattr(tool, "name", None) == "save_reference_meal_plan"
-                        ],
+                        tools=[save_tool],
                         tool_choice={"type": "function", "function": {"name": "save_reference_meal_plan"}},
                     )
 
@@ -412,6 +431,12 @@ class MealPlanResultMiddleware(AgentMiddleware):
                             "原谱勺量或无法估算项应留在原文，必要时可提交空列表。"
                             "未报错字段、菜谱、制作时间和商品选择由服务端保留。"
                             if save_error_code == "reference_amounts_invalid"
+                            else "餐单替代关系校验失败。本次只调用一次save_reference_meal_plan，"
+                            "仅提交replacement_correction。"
+                            "按真实工具反馈列出全部待修正菜位，meal_index和dish_index均从0开始。"
+                            "本应是共用菜时填replacement=null。多人替代菜使用本餐共用菜的菜位索引和本餐部分成员。"
+                            "首次的菜谱、餐次、份量和商品由服务端从原稿保留，不能重新提交。"
+                            if save_error_code == "reference_replacement_invalid"
                             else "餐单中文译文校验失败。本次只调用一次save_reference_meal_plan，"
                             "且只提交translation_correction："
                             "列出需修正的首次已选recipe_option和完整display_zh。"
@@ -537,7 +562,10 @@ class MealPlanResultMiddleware(AgentMiddleware):
                 else "save"
             )
             raise HealthVisionError(
-                f"reference_{kind}_correction_invalid", "餐单保存修正须只提交一个保存调用，本轮已停止", 422
+                "reference_save_correction_exhausted"
+                if error_code == "reference_replacement_invalid"
+                else f"reference_{kind}_correction_invalid",
+                "餐单保存修正须只提交一个保存调用，本轮已停止", 422,
             )
         if preview_id is not None and message.type == "ai" and (message.tool_calls or message.invalid_tool_calls):
             raise HealthVisionError("planner_finalization_invalid", "餐单保存后的最终回复不允许继续调用工具", 422)

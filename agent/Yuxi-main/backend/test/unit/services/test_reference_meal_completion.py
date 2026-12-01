@@ -25,6 +25,7 @@ from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
 from langgraph.prebuilt.tool_node import ToolRuntime
 from pydantic import Field, ValidationError, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from test.unit.services.test_reference_meal_selection import CHINESE, assembly, payload  # noqa: F401
 from yuxi.services import reference_meal_selection_service as selection
@@ -44,7 +45,12 @@ from yuxi.services.reference_meal_plan_types import (
 )
 from yuxi.services.reference_meal_composition import REFERENCE_MEAL_POLICY_VERSION
 from yuxi.services.reference_meal_selection_service import (
-    ReferenceOptionSelection, ReferenceOptionTranslationCorrection, ReferenceReadSelection, ReferenceServingCorrection,
+    ReferenceOptionSelection,
+    ReferenceOptionTranslationCorrection,
+    ReferenceReadSelection,
+    ReferenceReplacementCorrection,
+    ReferenceReplacementError,
+    ReferenceServingCorrection,
     ReferenceTranslationCorrection,
 )
 from yuxi.services.reference_serving import ReferenceServingError
@@ -94,6 +100,7 @@ def selected_tool():
         "field_validator": field_validator,
         "model_validator": model_validator,
         "ValidationError": ValidationError,
+        "SkipJsonSchema": SkipJsonSchema,
         "ReferenceMeal": ReferenceMeal,
         "ReferencePurchaseItem": ReferencePurchaseItem,
         "ReferencePurchaseGap": ReferencePurchaseGap,
@@ -102,6 +109,8 @@ def selected_tool():
         "ReferenceTranslationCorrection": ReferenceTranslationCorrection,
         "ReferenceOptionSelection": ReferenceOptionSelection,
         "ReferenceOptionTranslationCorrection": ReferenceOptionTranslationCorrection,
+        "ReferenceReplacementCorrection": ReferenceReplacementCorrection,
+        "ReferenceReplacementError": ReferenceReplacementError,
         "ReferenceServingCorrection": ReferenceServingCorrection,
         "ReferenceServingError": ReferenceServingError,
         "REFERENCE_TERMINAL_SAVE_MESSAGE": REFERENCE_TERMINAL_SAVE_MESSAGE,
@@ -124,6 +133,7 @@ def selected_tool():
             "_reference_save_failure_index",
             "reference_save_error_group",
             "_reference_save_validation_error",
+            "reference_replacement_validation_issues",
             "reference_serving_validation_issues",
             "reference_correction_source",
             "reference_coverage_feedback",

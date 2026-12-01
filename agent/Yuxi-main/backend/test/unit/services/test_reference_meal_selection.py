@@ -5,17 +5,20 @@ from copy import deepcopy
 from dataclasses import dataclass
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock
+import json
 import sys
 
 import pytest
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import ToolNode
+from langgraph.prebuilt.tool_node import ToolRuntime
 from pydantic import ValidationError
 
 from yuxi.agents.toolkits.meal_planner import save_reference_meal_plan
 from yuxi.services import recipe_translation_service as translations, reference_meal_selection_service as selection
 from yuxi.services.health_vision_types import HealthVisionError
+from yuxi.services.reference_meal_plan_service import checked_reference_meals
 from yuxi.services.reference_meal_plan_types import REFERENCE_TOOLS, ReferencePlanDraft
 from yuxi.services.reference_recipe_matching import reference_candidate_key, reference_ingredient_candidates
 
@@ -452,8 +455,11 @@ def assembly(monkeypatch):
     }
     state = SimpleNamespace(
         document=document,
+        documents={("rice-file", "rice-chunk"): document},
+        ingredient_check=opened["recipe_check"],
         opened=[opened],
         selected_meals=["breakfast"],
+        participant_ids=["00000000-0000-4000-8000-000000000001"],
         products=[product()],
         context=SimpleNamespace(uid="synthetic-user"),
         cached=None,
@@ -467,7 +473,7 @@ def assembly(monkeypatch):
 
     async def current(*args):
         """当前餐次选择由合成服务边界提供。"""
-        return {"selection": {"meal_types": state.selected_meals}}
+        return {"selection": {"meal_types": state.selected_meals, "participant_ids": state.participant_ids}}
 
     async def receipts(db, selected_run, tool):
         """不同工具的成功回执只属于所选合成 Run。"""
@@ -476,8 +482,7 @@ def assembly(monkeypatch):
 
     async def fresh(db, file_id, chunk_id):
         """模拟对象重读，不替代真实原始字节验收。"""
-        assert (file_id, chunk_id) == ("rice-file", "rice-chunk")
-        return deepcopy(state.document)
+        return deepcopy(state.documents[(file_id, chunk_id)])
 
     fake_service = ModuleType("yuxi.services.reference_meal_plan_service")
     fake_service.bound_reference_context = current
@@ -504,6 +509,186 @@ class SaveContext:
     uid: str = "synthetic-user"
     request_id: str = "synthetic-request"
     tools: tuple = REFERENCE_TOOLS
+
+
+def selection_with_options(assembly, meal_dish_counts):
+    """建立不同原谱与真实的菜谱选项映射。"""
+    chosen = payload()
+    chosen["meals"] = []
+    assembly.selected_meals = list(meal_dish_counts)
+    assembly.opened.clear()
+    for meal_type, count in meal_dish_counts.items():
+        dishes = []
+        for _ in range(count):
+            index = len(assembly.opened)
+            dish_id = f"test-recipe-{index}"
+            option = f"r{index:016x}"
+            document = {
+                **assembly.document, "file_id": dish_id, "chunk_id": f"chunk-{index}",
+                "content": RAW.replace("# Rice", f"# Rice {index}"),
+            }
+            assembly.documents[dish_id, document["chunk_id"]] = document
+            assembly.opened.append({
+                **document, "recipe_option": option, "recipe_check": deepcopy(assembly.ingredient_check),
+            })
+            dishes.append({
+                "recipe_option": option, "cooking_minutes": index + 10,
+                "serving_suggestion": serving_for(assembly.participant_ids),
+            })
+        chosen["meals"].append({"meal_type": meal_type, "dishes": dishes})
+    return chosen
+
+
+def serving_for(member_ids):
+    return {"members": [{"member_id": member, "cooked_grams": 123} for member in member_ids]}
+
+
+def checked_servings(assembly, draft):
+    members = [{"id": member, "name": f"成员{i}"} for i, member in enumerate(assembly.participant_ids)]
+    return checked_reference_meals(draft, assembly.documents, members, require_translation=False, require_servings=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_file_ids", [False, True])
+async def test_single_diner_cross_meal_replacement_recovers_all_six_dishes(assembly, legacy_file_ids):
+    chosen = selection_with_options(assembly, {"breakfast": 2, "lunch": 2, "dinner": 2})
+    dishes = [dish for meal in chosen["meals"] for dish in meal["dishes"]]
+    if legacy_file_ids:
+        for dish, document in zip(dishes, assembly.opened, strict=True):
+            dish.pop("recipe_option")
+            dish.update(file_id=document["file_id"], chunk_id=document["chunk_id"])
+        dishes[5]["replaces_file_id"] = dishes[2]["file_id"]
+    else:
+        dishes[5]["replaces_recipe_option"] = dishes[2]["recipe_option"]
+
+    async def save(context, draft):
+        return {"preview_id": "synthetic-preview", "meals": checked_servings(assembly, draft)}
+
+    saved = AsyncMock(side_effect=save)
+    sys.modules["yuxi.services.reference_meal_plan_service"].save_reference_plan = saved
+    context = SaveContext()
+    graph = StateGraph(MessagesState, context_schema=SaveContext)
+    graph.add_node("tools", ToolNode([save_reference_meal_plan]))
+    graph.add_edge(START, "tools")
+    graph.add_edge("tools", END)
+    compiled = graph.compile()
+    human = HumanMessage("合成单人三餐", additional_kwargs={"health_request_id": context.request_id})
+    first = AIMessage(content="", tool_calls=[
+        {"id": "first", "name": save_reference_meal_plan.name, "args": {"read_selection": chosen}}
+    ])
+    state = await compiled.ainvoke({"messages": [human, first]}, context=context)
+    feedback = state["messages"][-1]
+    assert isinstance(feedback, ToolMessage) and feedback.status == "error"
+    error = json.loads(feedback.content)
+    assert error["error_code"] == "reference_replacement_invalid"
+    assert [(issue["meal_index"], issue["dish_index"], issue["field"]) for issue in error["issues"]] == [
+        (2, 1, "replacement")
+    ]
+    saved.assert_not_awaited()
+
+    repair = AIMessage(content="", tool_calls=[{
+        "id": "repair", "name": save_reference_meal_plan.name,
+        "args": {"replacement_correction": [{"meal_index": 2, "dish_index": 1, "replacement": None}]},
+    }])
+    state = await compiled.ainvoke({"messages": [*state["messages"], repair]}, context=context)
+    receipt = state["messages"][-1]
+    assert isinstance(receipt, ToolMessage) and receipt.status == "success"
+    assert json.loads(receipt.content)["preview_id"] == "synthetic-preview"
+    saved.assert_awaited_once()
+    persisted = saved.await_args.args[1]
+    assert len(persisted.product_matches) == 1
+    assert [len(meal.dishes) for meal in persisted.meals] == [2, 2, 2]
+    for index, dish in enumerate(dish for meal in persisted.meals for dish in meal.dishes):
+        assert dish.file_id == assembly.opened[index]["file_id"] and dish.cooking_minutes == index + 10
+        assert not dish.alternative_for and dish.replaces_file_id is None
+        assert dish.serving_suggestion.members[0].cooked_grams == 123
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "target, members, other_target, other_members, expected",
+    [
+        (4, [0], None, [], [(2, "target_dish_index")]),
+        (2, [0], None, [], [(2, "target_dish_index")]),
+        (0, [2], None, [], [(2, "member_ids")]),
+        (0, [0, 0], None, [], [(2, "member_ids")]),
+        (0, [0, 1], None, [], [(2, "member_ids")]),
+        (0, [0], 0, [0], [(3, "member_ids")]),
+        (0, [0], 0, [1], [(2, "member_ids"), (3, "member_ids")]),
+        (0, [0], 2, [1], [(3, "target_dish_index")]),
+    ],
+)
+async def test_multi_diner_replacement_rejects_invalid_dish_or_members(
+    assembly, target, members, other_target, other_members, expected
+):
+    people = [f"00000000-0000-4000-8000-{i:012d}" for i in range(1, 4)]
+    assembly.participant_ids = people[:2]
+    chosen = selection_with_options(assembly, {"breakfast": 4, "lunch": 4})
+    dishes = chosen["meals"][1]["dishes"]
+    dishes[2]["replacement"] = {"target_dish_index": target, "member_ids": [people[i] for i in members]}
+    if other_target is not None:
+        dishes[3]["replacement"] = {"target_dish_index": other_target, "member_ids": [people[i] for i in other_members]}
+
+    with pytest.raises(selection.ReferenceReplacementError) as rejected:
+        await selection.assemble_reference_selection(assembly.context, chosen)
+    assert [
+        (issue["dish_index"], issue["field"].removeprefix("replacement.")) for issue in rejected.value.issues
+        if issue["meal_index"] == 1
+    ] == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy_file_ids", [False, True])
+async def test_multi_diner_repair_revalidates_both_actual_dish_servings(assembly, legacy_file_ids):
+    first = assembly.participant_ids[0]
+    second = "00000000-0000-4000-8000-000000000002"
+    assembly.participant_ids.append(second)
+    chosen = selection_with_options(assembly, {"breakfast": 3})
+    dishes = chosen["meals"][0]["dishes"]
+    if legacy_file_ids:
+        for dish, document in zip(dishes, assembly.opened, strict=True):
+            dish.pop("recipe_option")
+            dish.update(file_id=document["file_id"], chunk_id=document["chunk_id"])
+        dishes[2].update(alternative_for=[second], replaces_file_id=dishes[2]["file_id"])
+    else:
+        dishes[2]["replacement"] = {"target_dish_index": 2, "member_ids": [second]}
+    dishes[2]["serving_suggestion"] = serving_for([first])
+
+    async def save(context, draft):
+        assert draft.meals[0].dishes[2].replaces_file_id == draft.meals[0].dishes[0].file_id
+        assert list(map(str, draft.meals[0].dishes[2].alternative_for)) == [second]
+        return {"preview_id": "synthetic-preview", "meals": checked_servings(assembly, draft)}
+
+    saved = AsyncMock(side_effect=save)
+    sys.modules["yuxi.services.reference_meal_plan_service"].save_reference_plan = saved
+    context = SaveContext()
+    messages = [HumanMessage("合成两人餐", additional_kwargs={"health_request_id": context.request_id})]
+
+    async def submit(call_id, **args):
+        messages.append(AIMessage(
+            content="", tool_calls=[{"id": call_id, "name": save_reference_meal_plan.name, "args": args}]
+        ))
+        runtime = ToolRuntime({"messages": messages}, context, {}, lambda _: None, call_id, None)
+        return await save_reference_meal_plan.coroutine(runtime=runtime, **args)
+
+    rejected = await submit("invalid", read_selection=chosen)
+    assert json.loads(rejected.content)["error_code"] == "reference_replacement_invalid"
+    messages.append(rejected)
+    stale = await submit("replacement", replacement_correction=[
+        {"meal_index": 0, "dish_index": 2, "replacement": {"target_dish_index": 0, "member_ids": [second]}}
+    ])
+    issues = json.loads(stale.content)["issues"]
+    assert [(issue["dish_index"], issue["field"]) for issue in issues] == [(0, "members"), (2, "members")]
+    messages.append(stale)
+    result = await submit("serving", serving_correction=[
+        {"meal_index": 0, "dish_index": 0, "serving_suggestion": serving_for([first])},
+        {"meal_index": 0, "dish_index": 2, "serving_suggestion": serving_for([second])},
+    ])
+    assert result["preview_id"] == "synthetic-preview" and saved.await_count == 2
+    assert [
+        [item["member_id"] for item in dish["serving_suggestion"]["members"]]
+        for dish in result["meals"][0]["dishes"]
+    ] == [[first], [first, second], [second]]
 
 
 @pytest.mark.asyncio
