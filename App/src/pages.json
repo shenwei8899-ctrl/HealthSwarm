@@ -67,13 +67,6 @@
       }
     },
     {
-      "path": "pages/chat/agent",
-      "style": {
-        "navigationStyle": "custom",
-        "navigationBarTitleText": "健康助手"
-      }
-    },
-    {
       "path": "pages/profile/index",
       "style": {
         "navigationStyle": "custom",

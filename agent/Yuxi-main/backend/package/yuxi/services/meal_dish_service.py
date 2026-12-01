@@ -5,7 +5,7 @@ import re
 import time
 import logging
 from datetime import date, datetime, timedelta, time as day_time
-from decimal import Decimal, ROUND_CEILING
+from decimal import Decimal, InvalidOperation, ROUND_CEILING
 from uuid import uuid4, uuid5, NAMESPACE_URL
 from zoneinfo import ZoneInfo
 
@@ -428,22 +428,14 @@ async def purchase_items(session, uid, family_id, dishes, catalog, *, resolved=N
                 ):
                     raise HealthVisionError("dish_product_changed", "食材商品或包装已变化，请重新匹配", 409)
                 refs = ingredients.intersection(item["ingredient_refs"])
-                quantity = reference_pack_quantity(refs, sku)
-                if quantity is None:
-                    # 原建议只在其所引用食材均属于本菜时可沿用，不能带入别菜数量。
-                    owners = [
-                        d for m in source["meals"] for d in m["dishes"] if set(d["ingredients"]).intersection(refs)
-                    ]
-                    if set(item["ingredient_refs"]) != refs or (len(owners) != 1 and item not in product_choices):
-                        raise HealthVisionError(
-                            "dish_quantity_missing", "原食谱缺少独立用量，暂不能计算这道菜的采购数量", 409
-                        )
-                    quantity = item["quantity"]
-                entry = reference_items.setdefault(sid, {"sku_id": sid, "quantity": 0, "sku": sku, "mass_refs": []})
-                if reference_pack_quantity(refs, sku) is not None:
-                    entry["mass_refs"].extend(refs)
-                else:
-                    entry["quantity"] += quantity
+                if sku.get("sale_status") != "available" or int(sku.get("available_quantity") or 0) < 1:
+                    raise HealthVisionError("dish_stock_missing", f"{sku['product_name']}暂不可售或已售罄", 409)
+                if type(sku.get("price_cent")) is not int or sku["price_cent"] < 0:
+                    raise HealthVisionError("dish_price_missing", f"{sku['product_name']}价格暂无法核对", 409)
+                entry = reference_items.setdefault(sid, {"sku": sku, "fraction": Decimal(0), "unconfirmed": False})
+                fraction, unconfirmed = reference_pack_demand(refs, sku)
+                entry["fraction"] += fraction
+                entry["unconfirmed"] |= unconfirmed
     grouped = {}
     for requirement in requirements:
         identity = (requirement.get("sku_id"), requirement.get("food_id"), requirement.get("ingredient_code"))
@@ -455,14 +447,16 @@ async def purchase_items(session, uid, family_id, dishes, catalog, *, resolved=N
             grouped[identity] = copy.deepcopy(requirement)
     requirements = list(grouped.values())
     fractions = {}
-    from yuxi.services.commerce_sku_selection import pack_grams
-
     for sid, entry in reference_items.items():
-        refs = entry.pop("mass_refs")
-        net = pack_grams(entry["sku"])
-        mass = reference_mass(refs) if refs else Decimal(0)
-        fractions[sid] = Decimal(entry["quantity"]) + (mass / net if mass and net else 0)
-    items = selection_packages(requirements, catalog, fractions)
+        # 未知部分只建议一件；同一规格跨菜共享已知用量，避免逐菜凑整。
+        fraction = max(entry["fraction"], Decimal(1) if entry["unconfirmed"] else Decimal(0))
+        fractions[sid] = fraction
+    items = selection_packages(
+        requirements,
+        catalog,
+        fractions,
+        unconfirmed={sid for sid, entry in reference_items.items() if entry["unconfirmed"]},
+    )
     if not items:
         if items == [] and gaps and resolved and any(source.get("food_restrictions") for _, _, _, source in resolved):
             return items, requirements, gaps
@@ -525,28 +519,28 @@ def reference_product_packages(original, source, catalog):
             raise HealthVisionError("dish_stock_missing", "本菜已匹配商品暂不可售，请稍后再试", 409)
         if not same_reference_product_information(saved, product):
             raise HealthVisionError("dish_product_changed", "食材商品资料已变化，请重新安排", 409)
-        candidates = []
+        candidates, invalid_price = [], False
         for sku in product["skus"]:
-            # 无明确质量时建议一包，沿用购买面板的数量调整；不声称这是个人食用份量。
-            quantity = reference_pack_quantity(refs, sku)
-            if quantity is None:
-                if reference_mass(refs) is not None:
-                    continue
-                quantity = 1
-            if (
-                sku.get("sale_status") != "available"
-                or int(sku.get("available_quantity") or 0) < quantity
-                or type(sku.get("price_cent")) is not int
-                or sku["price_cent"] < 0
-            ):
+            if sku.get("sale_status") != "available" or int(sku.get("available_quantity") or 0) < 1:
+                continue
+            if type(sku.get("price_cent")) is not int or sku["price_cent"] < 0:
+                invalid_price = True
                 continue
             if reference_restriction_conflict(reference_product_composition(sku), restrictions):
                 raise HealthVisionError("reference_restriction_conflict", "商品含已明确填写的过敏或忌口成分", 422)
-            candidates.append((sku["price_cent"] * quantity, str(sku["sku_id"]), quantity, sku))
+            fraction, unconfirmed = reference_pack_demand(refs, sku)
+            suggestion = reference_quantity_suggestion(fraction, sku, unconfirmed)
+            # 可核算且库存足够的规格优先；未知用量的一件价格不冒充覆盖原谱的成本。
+            priority = 2 if unconfirmed else int(suggestion["suggested_quantity"] > sku["available_quantity"])
+            candidates.append(
+                (priority, sku["price_cent"] * suggestion["suggested_quantity"], str(sku["sku_id"]), sku, suggestion)
+            )
         if not candidates:
-            raise HealthVisionError("dish_stock_missing", "本菜已匹配商品没有库存充足的可售规格", 409)
-        _, _, quantity, sku = min(candidates, key=lambda item: item[:2])
-        result.append({**reference_product(sku, quantity), "ingredient_refs": refs})
+            if invalid_price:
+                raise HealthVisionError("dish_price_missing", f"{product['product_name']}价格暂无法核对", 409)
+            raise HealthVisionError("dish_stock_missing", f"{product['product_name']}暂不可售或已售罄", 409)
+        _, _, _, sku, suggestion = min(candidates, key=lambda item: item[:3])
+        result.append({**reference_product(sku, suggestion["quantity"]), **suggestion, "ingredient_refs": refs})
     return result
 
 
@@ -600,13 +594,14 @@ def _scoped_reference_gaps(original, source):
     return result
 
 
-def selection_packages(requirements, catalog, base):
+def selection_packages(requirements, catalog, base, *, unconfirmed=()):
     """对选定范围合并包装；组合包同时提供成分，库存冲突时回溯候选。"""
     from yuxi.services.commerce_sku_selection import pack_grams, direct_sku_matches
     from yuxi.services.daily_commerce_service import sku_matches_plan
 
     current = {str(s["sku_id"]): s for s in catalog["items"]}
     fractions = dict(base)
+    formal_fractions = {}
     if any(r.get("sku_id") for r in requirements):
         if not all(r.get("sku_id") for r in requirements):
             return None
@@ -615,7 +610,9 @@ def selection_packages(requirements, catalog, base):
             sku = current.get(sid)
             if not sku or not direct_sku_matches(sku, requirements):
                 return None
-            fractions[sid] = fractions.get(sid, Decimal(0)) + Decimal(row["required_value"]) / pack_grams(sku)
+            fraction = Decimal(row["required_value"]) / pack_grams(sku)
+            fractions[sid] = fractions.get(sid, Decimal(0)) + fraction
+            formal_fractions[sid] = formal_fractions.get(sid, Decimal(0)) + fraction
     else:
         groups = []
         for row in requirements:
@@ -641,7 +638,7 @@ def selection_packages(requirements, catalog, base):
         groups.sort(key=len)
         assigned = {}
 
-        def allocate(index):
+        def allocate(index, include_reference=True):
             """只计算实际由该SKU承接的成分；同成分叠加，不同成分共用包装。"""
             if index == len(groups):
                 return True
@@ -649,10 +646,10 @@ def selection_packages(requirements, catalog, base):
                 previous = assigned.get(sid, {}).get(code, Decimal(0))
                 own = assigned.setdefault(sid, {})
                 own[code] = previous + fraction
-                total = base.get(sid, Decimal(0)) + max(own.values())
+                total = max(own.values()) + (base.get(sid, Decimal(0)) if include_reference else 0)
                 if total.to_integral_value(rounding=ROUND_CEILING) <= int(
                     current[sid].get("available_quantity") or 0
-                ) and allocate(index + 1):
+                ) and allocate(index + 1, include_reference):
                     return True
                 if previous:
                     own[code] = previous
@@ -662,17 +659,22 @@ def selection_packages(requirements, catalog, base):
                     del assigned[sid]
             return False
 
-        if not allocate(0):
+        # 完整配齐优先；只有不存在完整分配时，参考部分才收缩到可购库存。
+        if not allocate(0) and not allocate(0, include_reference=False):
             return None
         for sid, own in assigned.items():
             fractions[sid] = fractions.get(sid, Decimal(0)) + max(own.values())
+            formal_fractions[sid] = max(own.values())
     items = []
     for sid, fraction in fractions.items():
         sku = current[sid]
         quantity = int(fraction.to_integral_value(rounding=ROUND_CEILING))
-        if quantity <= 0 or quantity > int(sku.get("available_quantity") or 0) or sku.get("sale_status") != "available":
+        stock = int(sku.get("available_quantity") or 0)
+        formal_quantity = int(formal_fractions.get(sid, Decimal(0)).to_integral_value(rounding=ROUND_CEILING))
+        if quantity <= 0 or formal_quantity > stock or stock < 1 or sku.get("sale_status") != "available":
             return None
-        items.append({"sku_id": sid, "quantity": quantity, "sku": sku})
+        suggestion = reference_quantity_suggestion(fraction, sku, sid in unconfirmed) if sid in base else {}
+        items.append({"sku_id": sid, "quantity": quantity, "sku": sku, **suggestion})
     return items
 
 
@@ -741,21 +743,63 @@ def merchant_facts(sku):
     return product_facts(sku, include_description=True)
 
 
-def reference_pack_quantity(ingredients, sku):
-    """用已知质量与包装计算数量，不把毫升当克。"""
-    from yuxi.services.commerce_sku_selection import pack_grams
+def reference_quantity_suggestion(fraction, sku, unconfirmed=False):
+    """建议数量独立于可售资格，库存截断和未知用量均明确提示。"""
+    suggested = max(1, int(fraction.to_integral_value(rounding=ROUND_CEILING))) if fraction else 1
+    quantity = min(suggested, int(sku["available_quantity"]))
+    notices = []
+    if unconfirmed:
+        notices.append("部分用量无法按商城规格换算，建议数量请按实际需要调整。")
+    else:
+        notices.append(f"按原谱用量建议{suggested}件，可按实际需要调整。")
+    if quantity < suggested:
+        notices.append(f"建议{suggested}件，当前最多可购{quantity}件，尚未覆盖建议数量。")
+    return {
+        "quantity": quantity,
+        "suggested_quantity": suggested,
+        "quantity_basis": "needs_confirmation" if unconfirmed else "recipe_quantity",
+        "quantity_notice": "".join(notices),
+    }
 
-    grams, net = reference_mass(ingredients), pack_grams(sku)
-    return int((grams / net).to_integral_value(rounding=ROUND_CEILING)) if grams and net else None
 
-
-def reference_mass(ingredients):
-    """只读取原文明确质量，杯、勺或件数保持未知。"""
-    grams = Decimal(0)
+def reference_pack_demand(ingredients, sku):
+    """只将明确且同量纲的原谱用量换成商城件数，克和毫升保持独立。"""
+    units = {
+        "g": ("mass", 1),
+        "克": ("mass", 1),
+        "kg": ("mass", 1000),
+        "千克": ("mass", 1000),
+        "公斤": ("mass", 1000),
+        "ml": ("volume", 1),
+        "毫升": ("volume", 1),
+        "l": ("volume", 1000),
+        "升": ("volume", 1000),
+        "piece": ("count", 1),
+        "个": ("count", 1),
+        "枚": ("count", 1),
+    }
+    net = sku.get("net_content") or {}
+    dimension, multiplier = units.get(str(net.get("unit", "")).lower(), (None, 1))
+    try:
+        pack = Decimal(str(net.get("value", 0))) * multiplier
+    except (InvalidOperation, ValueError, TypeError):
+        return Decimal(0), True
+    if not dimension or not pack.is_finite() or pack <= 0:
+        return Decimal(0), True
+    total, unconfirmed = Decimal(0), False
     for text in ingredients:
-        match = re.fullmatch(r"[^\d.+\-*/×^=~～至到–—]*?(\d+(?:\.\d+)?)\s*(千克|公斤|kg|克|g)\s*", text.strip(), re.I)
+        match = re.fullmatch(
+            r"[^\d.+\-*/×^=~～至到–—½¼¾⅓⅔]*?(\d+(?:\.\d+)?)\s*(千克|公斤|kg|克|g|毫升|ml|升|l|个|枚)\s*",
+            text.strip(),
+            re.I,
+        )
         if not match:
-            return None
+            unconfirmed = True
+            continue
         amount, unit = match.groups()
-        grams += Decimal(amount) * (1000 if unit.lower() in {"千克", "公斤", "kg"} else 1)
-    return grams if grams > 0 else None
+        own_dimension, multiplier = units[unit.lower()]
+        if own_dimension != dimension or Decimal(amount) <= 0:
+            unconfirmed = True
+            continue
+        total += Decimal(amount) * multiplier
+    return total / pack, unconfirmed or total <= 0

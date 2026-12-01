@@ -33,11 +33,6 @@ function healthEntryText(item) {
   }
   return (item.status === 'needs_input' ? '需补充信息' : '暂不可用') + (reasons[item.reason_code] ? ' · ' + reasons[item.reason_code] : '')
 }
-function openHealthTask(entry) {
-  if (!selectedHealthId.value || !['consultation', 'blood_glucose_review', 'blood_lipids_review', 'blood_pressure_review'].includes(entry?.entry_type) ||
-    !(entry.status === 'available' || entry.reason_code === 'consent_required') || healthBusy.value) return
-  uni.navigateTo({ url: `/pages/chat/agent?memberId=${encodeURIComponent(selectedHealthId.value)}&taskType=${encodeURIComponent(entry.entry_type)}` })
-}
 const unsaved = computed(() => {
   if (!member.value) return true
   try { return JSON.stringify(basicProfileInput(form.value)) !== JSON.stringify(basicProfileInput(member.value.profile)) }
@@ -251,7 +246,6 @@ onMounted(showLoad); onShow(showLoad); onHide(discard); onUnload(discard)
         <text v-if="healthDiagnostics" class="helper">以下状态来自当前服务端，只用于提示；实际提交时仍会重新核对授权与资料。</text>
         <view v-for="entry in healthEntries" :key="entry.entry_type">
           <text class="helper">{{ healthEntryLabels[entry.entry_type] }}：{{ healthEntryText(entry) }}</text>
-          <button v-if="(entry.status === 'available' || entry.reason_code === 'consent_required') && ['consultation', 'blood_glucose_review', 'blood_lipids_review', 'blood_pressure_review'].includes(entry.entry_type)" class="secondary-button" :disabled="healthBusy" @click="openHealthTask(entry)">进入{{ healthEntryLabels[entry.entry_type] }}</button>
         </view>
         <button class="secondary-button" :disabled="healthBusy || healthUncertain" @click="createHealthMember">为我创建健康档案</button>
         <text v-if="healthUncertain" class="helper">写入结果未确定，请先回读成员或关联状态。</text>

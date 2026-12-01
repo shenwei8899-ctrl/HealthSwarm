@@ -1,6 +1,7 @@
 """按商品保存的参考菜可以生成采购建议，缺口与既有事实保持独立。"""
 
 from copy import deepcopy
+from decimal import Decimal
 from unittest.mock import AsyncMock
 
 import pytest
@@ -9,6 +10,7 @@ from yuxi.services import meal_dish_service as service
 from yuxi.services.daily_commerce_service import group_catalog_products
 from yuxi.services.health_vision_types import HealthVisionError
 from yuxi.services.reference_meal_plan_service import reference_product, reference_product_group
+from yuxi.services.commerce_sku_selection import merchant_identity
 
 
 def purchase_case():
@@ -130,8 +132,9 @@ def test_known_mass_does_not_choose_cheaper_unconvertible_pack():
     chosen = service.reference_product_packages(original, source, catalog)
     assert chosen[0]["sku_id"] == "rice-250" and chosen[0]["quantity"] == 2
     catalog["items"][0]["net_content"] = None
-    with pytest.raises(HealthVisionError, match="dish_stock_missing"):
-        service.reference_product_packages(original, source, catalog)
+    chosen = service.reference_product_packages(original, source, catalog)
+    assert chosen[0]["sku_id"] == "unknown-pack" and chosen[0]["quantity"] == 1
+    assert chosen[0]["quantity_basis"] == "needs_confirmation"
 
 
 @pytest.mark.asyncio
@@ -171,8 +174,10 @@ async def test_shared_product_is_scoped_per_dish_then_mass_is_merged(monkeypatch
     monkeypatch.setattr(service, "read_origin", AsyncMock(return_value=(original, {}, [], source)))
     dishes = [{"origin": {"source": {"kind": "reference"}}}] * 2
     items, _, gaps = await service.purchase_items(None, "self", "family", dishes, catalog)
-    assert [(i["sku_id"], i["quantity"]) for i in items] == [("rice-250", 3), ("salt-500", 2)]
+    assert [(i["sku_id"], i["quantity"]) for i in items] == [("rice-250", 3), ("salt-500", 1)]
     assert len(gaps) == 2
+
+
 def test_dish_purchase_rechecks_resolved_ingredient_codes_and_memory():
     from yuxi.services.meal_dish_service import validate_purchase_restrictions
 
@@ -197,3 +202,132 @@ def test_dish_purchase_rechecks_resolved_ingredient_codes_and_memory():
         validate_purchase_restrictions(resolved, [{**sku, "product_name": "牛肉"}])
     with pytest.raises(HealthVisionError, match="reference_restriction_unverified"):
         validate_purchase_restrictions(resolved, [{**sku, "ingredients": []}])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "ref,net,suggested,basis",
+    [
+        ("大米100克", {"value": "950", "unit": "ml"}, 1, "needs_confirmation"),
+        ("大米600克", {"value": "250", "unit": "g"}, 3, "recipe_quantity"),
+        ("大米1.2千克", {"value": "500", "unit": "g"}, 3, "recipe_quantity"),
+        ("大米1200毫升", {"value": "0.5", "unit": "l"}, 3, "recipe_quantity"),
+        ("大米1.2升", {"value": "500", "unit": "ml"}, 3, "recipe_quantity"),
+        ("大米12枚", {"value": "10", "unit": "piece"}, 2, "recipe_quantity"),
+        ("大米12枚", {"value": "1", "unit": "pack"}, 1, "needs_confirmation"),
+        ("大米适量", {"value": "500", "unit": "g"}, 1, "needs_confirmation"),
+        ("大米1/2克", {"value": "500", "unit": "g"}, 1, "needs_confirmation"),
+        ("大米100克", {"value": "NaN", "unit": "g"}, 1, "needs_confirmation"),
+    ],
+)
+async def test_mall_specs_generate_editable_suggestions_through_purchase(monkeypatch, ref, net, suggested, basis):
+    original, source, catalog = purchase_case()
+    original["ingredients"][0] = ref
+    catalog["items"][0]["net_content"] = net
+    source["product_matches"][0]["ingredient_refs"] = [ref]
+    monkeypatch.setattr(service, "read_origin", AsyncMock(return_value=(original, {}, [], source)))
+    items, _, _ = await service.purchase_items(
+        None, "self", "family", [{"origin": {"source": {"kind": "reference"}}}], catalog
+    )
+    rice = items[0]
+    assert rice["quantity"] == rice["suggested_quantity"] == suggested
+    assert rice["quantity_basis"] == basis
+    assert rice["sku"]["net_content"] == net
+    assert "调整" in rice["quantity_notice"]
+
+
+@pytest.mark.asyncio
+async def test_combined_suggestion_exceeds_stock_but_available_quantity_can_be_edited(monkeypatch):
+    original, source, catalog = purchase_case()
+    catalog["items"][0]["available_quantity"] = 2
+    monkeypatch.setattr(service, "read_origin", AsyncMock(return_value=(original, {}, [], source)))
+    items, _, _ = await service.purchase_items(
+        None, "self", "family", [{"origin": {"source": {"kind": "reference"}}}] * 2, catalog
+    )
+    assert items[0]["quantity"] == 2
+    assert items[0]["suggested_quantity"] == 3
+    assert "当前最多可购2件" in items[0]["quantity_notice"]
+    assert "尚未覆盖" in items[0]["quantity_notice"]
+
+
+@pytest.mark.asyncio
+async def test_unknown_ref_does_not_erase_known_demand_or_multiply_one_piece_per_dish(monkeypatch):
+    original, source, catalog = purchase_case()
+    original["ingredients"].append("大米适量")
+    source["product_matches"][0]["ingredient_refs"].append("大米适量")
+    monkeypatch.setattr(service, "read_origin", AsyncMock(return_value=(original, {}, [], source)))
+    items, _, _ = await service.purchase_items(
+        None, "self", "family", [{"origin": {"source": {"kind": "reference"}}}] * 2, catalog
+    )
+    assert items[0]["quantity"] == 3
+    assert items[0]["quantity_basis"] == "needs_confirmation"
+    assert "无法按商城规格换算" in items[0]["quantity_notice"]
+    assert items[1]["quantity"] == 1
+
+
+def test_invalid_price_is_not_reported_as_out_of_stock():
+    original, source, catalog = purchase_case()
+    catalog["items"][0]["price_cent"] = None
+    with pytest.raises(HealthVisionError, match="dish_price_missing.*大米"):
+        service.reference_product_packages(original, source, catalog)
+
+
+@pytest.mark.parametrize("direct", [False, True])
+@pytest.mark.parametrize("stock,quantity", [(2, 2), (20, 3)])
+def test_formal_and_reference_demand_share_stock_and_final_suggestion(direct, stock, quantity):
+    _, _, catalog = purchase_case()
+    sku = catalog["items"][0]
+    sku["available_quantity"] = stock
+    sku["data_completeness"] = "complete"
+    sku["ingredients"] = [
+        {
+            "ingredient_id": "rice",
+            "ingredient_code": "rice",
+            "net_value": "250",
+            "net_unit": "g",
+            "convert_ratio": "1",
+            "loss_rate": "0",
+            "review_status": "approved",
+        }
+    ]
+    if direct:
+        requirement = {
+            "sku_id": "rice-250",
+            "required_value": "300",
+            "required_unit": "g",
+            "merchant_snapshot": merchant_identity(sku),
+        }
+    else:
+        requirement = {"ingredient_code": "rice", "required_value": "300", "required_unit": "g"}
+    items = service.selection_packages([requirement], catalog, {"rice-250": Decimal("1.2")})
+    assert len(items) == 1
+    assert items[0]["quantity"] == quantity
+    assert items[0]["suggested_quantity"] == 3
+    assert "建议3件" in items[0]["quantity_notice"]
+    if stock == 2:
+        assert "当前最多可购2件" in items[0]["quantity_notice"]
+    sku["available_quantity"] = 1
+    assert service.selection_packages([requirement], catalog, {"rice-250": Decimal("1.2")}) is None
+
+
+def test_formal_alternative_spec_is_used_before_reducing_reference_quantity():
+    _, _, catalog = purchase_case()
+    sku = catalog["items"][0]
+    sku.update({"available_quantity": 1, "data_completeness": "complete"})
+    sku["ingredients"] = [
+        {
+            "ingredient_id": "rice",
+            "ingredient_code": "rice",
+            "net_value": "250",
+            "net_unit": "g",
+            "convert_ratio": "1",
+            "loss_rate": "0",
+            "review_status": "approved",
+        }
+    ]
+    alternate = {**deepcopy(sku), "sku_id": "rice-alternate", "price_cent": 500}
+    catalog["items"].append(alternate)
+    requirement = {"ingredient_code": "rice", "required_value": "250", "required_unit": "g"}
+    items = service.selection_packages([requirement], catalog, {"rice-250": Decimal(1)})
+    assert {(item["sku_id"], item["quantity"]) for item in items} == {("rice-250", 1), ("rice-alternate", 1)}
+    assert all("尚未覆盖" not in item.get("quantity_notice", "") for item in items)

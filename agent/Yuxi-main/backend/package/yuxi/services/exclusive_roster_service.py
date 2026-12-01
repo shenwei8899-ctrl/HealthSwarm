@@ -26,9 +26,6 @@ def preserve_executed_meals(original, generated, protected):
 
 async def schedule_exclusive_roster(session, uid, family, *, group_id=None):
     """家庭事务内登记推荐更新，订单导出保持不可变。"""
-    from yuxi.services.exclusive_plan_service import PREVIEW_POLICY
-    from yuxi.services.task_service import tasker
-
     today = datetime.now(ZoneInfo("Asia/Shanghai")).date()
     rows = (
         await session.scalars(
@@ -39,6 +36,11 @@ async def schedule_exclusive_roster(session, uid, family, *, group_id=None):
             .with_for_update()
         )
     ).all()
+    if not rows:
+        return
+    from yuxi.services.exclusive_plan_service import PREVIEW_POLICY
+    from yuxi.services.task_service import tasker
+
     for row in rows:
         if group_id is not None and row.id != group_id:
             continue

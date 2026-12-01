@@ -7,7 +7,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { ref, computed } from 'vue'
-import { memberProfileChanges, saveMemberProfile, startMemberAnalysis } from '../src/services/member-profile.js'
+import { memberProfileChanges, readFamilyMemberStatus, removeFamilyMember, saveMemberProfile, startMemberAnalysis } from '../src/services/member-profile.js'
 import { setSession } from '../src/services/session.js'
 import { profileDraft, profileChanges } from '../src/services/family-archive-fields.js'
 import { createFamilyArchivesClient, archiveState } from '../src/services/family-archives-client.js'
@@ -109,9 +109,70 @@ function detail(overrides={}){
   const deps={useReplySelection,replyQuote,ref,computed,defineOptions(){},defineProps:()=>({id:'mother'}),defineEmits:()=>()=>{},defineExpose(){},onMounted(){},onUnmounted(){},onShow(){},onHide(){},onUnload(){},sessionRevision:()=>revision,profileDraft,profileChanges,
     restrictionIssue,basicProfileIssue,restrictionFields,preserveMemberEdit,readMemberEdit,clearMemberEdit,readMemberProfile:async()=>({profile:{householdId:'family',isOwner:true,selfMemberId:'creator',members:[m]},member:m,source:raw}),
     saveMemberProfile:async(...args)=>writes.push(args),request:async()=>({data:{}}),...overrides}
-  const page=new Function('deps',`const {${Object.keys(deps)}}=deps;${src};return {load,edit,save,hide,cancelEdit,section,conflictEdit,canEdit,profile,source,draft,error,busy,editing,requestClose,reload,writing,dirty,writeUncertain,report,reportError,reportBusy,reportHint,canOpenReport}`)(deps)
+  const page=new Function('deps',`const {${Object.keys(deps)}}=deps;${src};return {load,edit,save,hide,cancelEdit,section,conflictEdit,canEdit,profile,source,draft,error,busy,editing,requestClose,reload,writing,dirty,writeUncertain,report,reportError,reportBusy,reportHint,canOpenReport,canRemove,removeOrVerify,removalUncertain}`)(deps)
   return {...page,writes,changeAccount:()=>revision++}
 }
+
+test('removal uses the household member ID and relationship version, and unsigned absence cannot confirm it', async () => {
+  setup()
+  await removeFamilyMember('family', 'member/key', 2, async options => {
+    assert.deepEqual(options, { path: '/api/family/family/members/member%2Fkey/status', method: 'PUT',
+      data: {is_active:false,expected_version:2} })
+    return { data: {id:'member/key',is_active:false,relationship_version:3} }
+  })
+  const read = members => readFamilyMemberStatus('family','member/key',async () => ({data:{
+    id:'family',is_owner:true,members:[],inactive_members:members,
+  }}))
+  await assert.rejects(read([]), /无法核对/)
+  assert.equal(await read([{id:'member/key',is_active:false}]), 'inactive')
+})
+
+test('only an administrator viewing another member in the family sheet can submit removal', async () => {
+  for (const [embedded,isOwner,isSelf] of [[false,true,false],[true,false,false],[true,true,true]]) {
+    const p=detail({
+      defineProps:()=>({id:'mother',embedded}),
+      readMemberProfile:async()=>({profile:{householdId:'family',isOwner,members:[member()]},source:{...source(),is_self:isSelf}}),
+      removeFamilyMember:async()=>assert.fail('unexpected removal'),
+    })
+    await p.load()
+    assert.equal(Boolean(p.canRemove.value),false)
+    await p.removeOrVerify()
+  }
+})
+
+test('duplicate taps, cancelling, and changing account while confirmation is open do not write', async () => {
+  const confirmations = []
+  const p=detail({defineProps:()=>({id:'mother',embedded:true}),
+    removeFamilyMember:async()=>assert.fail('unexpected removal')})
+  uni.showModal=options=>confirmations.push(options)
+  await p.load()
+  p.edit();await p.removeOrVerify();assert.equal(confirmations.length,0);p.cancelEdit()
+  const first=p.removeOrVerify();await p.removeOrVerify()
+  assert.equal(confirmations.length,1)
+  confirmations[0].success({confirm:false});await first
+  const next=p.removeOrVerify();p.changeAccount();confirmations[1].success({confirm:true});await next
+})
+
+test('a timeout is recovered by status reads without replaying the write', async () => {
+  const events = [], writes = [], cleared = []
+  let reads = 0
+  const p=detail({
+    defineProps:()=>({id:'person-mother',embedded:true}),
+    defineEmits:()=> (...args)=>events.push(args),
+    readMemberProfile:async()=>({profile:{householdId:'family',isOwner:true,members:[{...member(),memberId:'person-mother'}]},source:source()}),
+    clearMemberEdit:id=>cleared.push(id),
+    removeFamilyMember:async(...args)=>{writes.push(args);throw Object.assign(new Error('timeout'),{code:'NETWORK_ERROR'})},
+    readFamilyMemberStatus:async()=>{if(++reads===1)throw new Error('offline');return 'inactive'},
+  })
+  uni.showModal=options=>options.success({confirm:true})
+  await p.load();await p.removeOrVerify()
+  assert.equal(p.removalUncertain.value,true)
+  assert.deepEqual(events,[])
+  await p.removeOrVerify(true)
+  assert.deepEqual(writes,[['family','mother',2]])
+  assert.deepEqual(cleared,['person-mother','mother'])
+  assert.deepEqual(events,[['removed',{familyId:'family',memberId:'mother'}]])
+})
 test('completion opens the exact member in edit mode and targets the first missing field',async()=>{
  const p=detail({defineProps:()=>({id:'mother',completeProfile:true,initialSection:'basic',initialField:'height_cm'}),nextTick:async()=>{}})
  const scroll=[];globalThis.uni.pageScrollTo=options=>scroll.push(options)
