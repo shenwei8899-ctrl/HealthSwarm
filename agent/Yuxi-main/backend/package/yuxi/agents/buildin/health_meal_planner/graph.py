@@ -27,6 +27,7 @@ from yuxi.agents.toolkits.meal_planner import (
     search_reference_recipes,
     read_reference_recipe,
     save_reference_meal_plan,
+    reference_correction_source,
     reference_save_failure_index,
 )
 from yuxi.agents.toolkits.health import query_family_nutrition_knowledge
@@ -337,6 +338,7 @@ class MealPlanResultMiddleware(AgentMiddleware):
                 raise HealthVisionError("reference_source_question_invalid", "菜谱来源无法核对，本轮已停止", 422)
             tools = tuple(name for name in request.runtime.context.tools if name != "query_family_nutrition_knowledge")
             save_failure = None
+            serving_issues = None
             correction_kind = "save"
             if tools == REFERENCE_TOOLS:
                 messages = request.state.get("messages", [])
@@ -360,6 +362,16 @@ class MealPlanResultMiddleware(AgentMiddleware):
                             else f"reference_{correction_kind}_correction_exhausted",
                             "餐单保存修正未完成，本轮已停止，请重新生成",
                             422,
+                        )
+                    if save_error_code == "reference_amounts_invalid":
+                        from yuxi.services.reference_meal_selection_service import serving_correction_issues
+
+                        selection = reference_correction_source(
+                            messages, save_failure, request.runtime.context.request_id,
+                            "reference_save_correction_exhausted",
+                        )
+                        serving_issues = serving_correction_issues(
+                            selection, json.loads(messages[save_failure].content)["issues"]
                         )
                     request = request.override(
                         tools=[
@@ -393,7 +405,15 @@ class MealPlanResultMiddleware(AgentMiddleware):
                             else ""
                         )
                         + (
-                            "餐单中文译文校验失败。本次只调用一次save_reference_meal_plan，且只提交translation_correction："
+                            "餐单份量校验失败。本次只调用一次save_reference_meal_plan，仅提交serving_correction。"
+                            f"按这份完整待修正列表填写，索引从0开始：{json.dumps(serving_issues, ensure_ascii=False)}。"
+                            "每道菜只提交报错的members或ingredient_amounts字段及其完整列表；两个字段都报错才同时提交。"
+                            "members每人只填member_id和cooked_grams。ingredient_amounts只用有依据的允许单位，"
+                            "原谱勺量或无法估算项应留在原文，必要时可提交空列表。"
+                            "未报错字段、菜谱、制作时间和商品选择由服务端保留。"
+                            if save_error_code == "reference_amounts_invalid"
+                            else "餐单中文译文校验失败。本次只调用一次save_reference_meal_plan，"
+                            "且只提交translation_correction："
                             "列出需修正的首次已选recipe_option和完整display_zh。"
                             "首次保存的餐次、菜谱和商品由服务端保留；不得重新提交read_selection、meals或product_matches。"
                             "按真实错误定位译文，保持原文数量、时间、单位和步骤顺序。"
@@ -492,7 +512,7 @@ class MealPlanResultMiddleware(AgentMiddleware):
         message = state["messages"][-1]
         preview_id = self._saved_reference_preview(state, runtime.context)
         save_failure = None
-        if (
+        if preview_id is None and (
             tuple(name for name in runtime.context.tools if name != "query_family_nutrition_knowledge")
             == REFERENCE_TOOLS
         ):

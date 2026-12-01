@@ -4,7 +4,8 @@ from copy import deepcopy
 from typing import Literal
 from uuid import UUID
 
-from pydantic import Field, TypeAdapter, field_validator, model_validator
+from pydantic import ConfigDict, Field, TypeAdapter, field_validator, model_validator
+from pydantic.json_schema import SkipJsonSchema
 
 from yuxi.services.health_vision_types import HealthDTO, HealthVisionError
 from yuxi.services.recipe_translation_types import RecipeChineseDisplay
@@ -16,18 +17,25 @@ from yuxi.services.reference_meal_composition import (
 from yuxi.services.reference_meal_plan_types import (
     ReferenceDishAssignment,
     ReferencePlanDraft,
-    ReferenceServingSuggestion,
+    ReferenceMemberServing,
+    ReferenceServingInput,
+    ReferenceSuggestedAmountInput,
 )
 
 
 class ReferenceReadDish(ReferenceDishAssignment):
     """只选择本轮已打开的原谱，可另给中文展示和制作估时。"""
 
+    # 缺项稿可解析以便收集所有待修正菜位，工具声明和保存校验仍要求份量。
+    model_config = ConfigDict(json_schema_extra={"required": ["file_id", "chunk_id", "serving_suggestion"]})
+
     file_id: str = Field(min_length=1, max_length=64)
     chunk_id: str = Field(min_length=1, max_length=128)
     display_zh: RecipeChineseDisplay | None = None
     cooking_minutes: int | None = Field(default=None, ge=1, le=1440, strict=True)
-    serving_suggestion: ReferenceServingSuggestion | None = None
+    serving_suggestion: ReferenceServingInput | SkipJsonSchema[None] = Field(
+        default=None, description="每道菜必填实际就餐者的熟食克数。整菜数字备菜量选填，原谱勺量留在原文。"
+    )
 
 
 class ReferenceReadMeal(HealthDTO):
@@ -92,10 +100,14 @@ class ReferenceTranslationCorrection(HealthDTO):
 class ReferenceOptionDish(HealthDTO):
     """用本次读取回执的选项标识菜谱及被替代的共用菜。"""
 
+    model_config = ConfigDict(json_schema_extra={"required": ["recipe_option", "serving_suggestion"]})
+
     recipe_option: str = Field(pattern=r"^r[0-9a-f]{16}$")
     display_zh: RecipeChineseDisplay | None = None
     cooking_minutes: int | None = Field(default=None, ge=1, le=1440, strict=True)
-    serving_suggestion: ReferenceServingSuggestion | None = None
+    serving_suggestion: ReferenceServingInput | SkipJsonSchema[None] = Field(
+        default=None, description="每道菜必填实际就餐者的熟食克数。整菜数字备菜量选填，原谱勺量留在原文。"
+    )
     alternative_for: list[UUID] = Field(default_factory=list, max_length=20)
     replaces_recipe_option: str | None = Field(default=None, pattern=r"^r[0-9a-f]{16}$")
 
@@ -117,6 +129,74 @@ class ReferenceOptionTranslationCorrection(HealthDTO):
 
     recipe_option: str = Field(pattern=r"^r[0-9a-f]{16}$")
     display_zh: RecipeChineseDisplay
+
+
+class ReferenceServingPatch(HealthDTO):
+    """只提交报错的份量字段，允许清空可选的整菜数字用量。"""
+
+    members: list[ReferenceMemberServing] | SkipJsonSchema[None] = Field(default=None, min_length=1, max_length=20)
+    ingredient_amounts: list[ReferenceSuggestedAmountInput] | SkipJsonSchema[None] = Field(default=None, max_length=30)
+
+    @model_validator(mode="after")
+    def require_change(self):
+        if self.members is None and self.ingredient_amounts is None:
+            raise ValueError("须提供至少一项待修正份量")
+        return self
+
+
+class ReferenceServingCorrection(HealthDTO):
+    """按首次提交的零基菜位修正指定字段。"""
+
+    meal_index: int = Field(ge=0, le=2, strict=True)
+    dish_index: int = Field(ge=0, lt=MAX_REFERENCE_DISHES, strict=True)
+    serving_suggestion: ReferenceServingPatch
+
+
+def serving_correction_issues(original, issues):
+    """补齐初次结构报错时尚未进入保存校验的空份量菜位。"""
+    covered = {
+        (item["meal_index"], item["dish_index"])
+        for item in issues
+        if item.get("field", "members").split("[", 1)[0] == "members"
+    }
+    return [
+        *issues,
+        *(
+            {"meal_index": meal_index, "dish_index": dish_index, "field": "members"}
+            for meal_index, meal in enumerate(original["meals"])
+            for dish_index, dish in enumerate(meal["dishes"])
+            if (meal_index, dish_index) not in covered
+            and (dish.get("serving_suggestion") is None or (
+                isinstance(dish["serving_suggestion"], dict) and not dish["serving_suggestion"].get("members")
+            ))
+        ),
+    ]
+
+
+def apply_reference_serving_correction(original, corrections, issues) -> dict:
+    """只覆盖本轮实际报错的菜位，合并后重验完整原稿结构。"""
+    selected = deepcopy(original)
+    patches = [ReferenceServingCorrection.model_validate(item) for item in corrections]
+    targets = {(item.meal_index, item.dish_index) for item in patches}
+    expected = {}
+    for issue in serving_correction_issues(original, issues):
+        target = (issue["meal_index"], issue["dish_index"])
+        field = issue.get("field", "members").split("[", 1)[0].split(".", 1)[0]
+        expected.setdefault(target, set()).add(field)
+    if not targets or len(targets) != len(patches) or targets != expected.keys():
+        raise ValueError("必须且只能修正本轮报错的全部菜位")
+    for item in patches:
+        dish = selected["meals"][item.meal_index]["dishes"][item.dish_index]
+        change = item.serving_suggestion.model_dump(mode="json", exclude_none=True)
+        if change.keys() != expected[(item.meal_index, item.dish_index)]:
+            raise ValueError("必须且只能修正本轮报错的份量字段")
+        original_suggestion = dish.get("serving_suggestion")
+        if not isinstance(original_suggestion, dict):
+            original_suggestion = {}
+        if "members" in change:
+            original_suggestion.pop("shares", None)
+        dish["serving_suggestion"] = original_suggestion | change
+    return _read_selection.validate_python(selected).model_dump(mode="json")
 
 
 _read_selection = TypeAdapter(ReferenceOptionSelection | ReferenceReadSelection)

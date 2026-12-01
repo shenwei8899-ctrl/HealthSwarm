@@ -338,6 +338,14 @@ async def receipt(sessions, context, name, payload):
     return ToolMessage(name=name, tool_call_id=op, content=content)
 
 
+def synthetic_serving_input(member_ids):
+    """使用合成成员份量，实际服务检查成员身份。"""
+    return {
+        "ingredient_amounts": [{"position": 0, "amount": 80 * len(member_ids), "unit": "克"}],
+        "members": [{"member_id": mid, "cooked_grams": 90} for mid in member_ids],
+    }
+
+
 async def grounded_plan(
     current, context, *, quantity=1, meal_type="breakfast", meal_types=None, read_selection=True, replacement=False
 ):
@@ -369,6 +377,7 @@ async def grounded_plan(
     )
     doc = await service.read_reference_recipe(context, file_id, chunk_id)
     opened = await receipt(sessions, context, "read_reference_recipe", doc)
+    servings = synthetic_serving_input(json.loads(initial.content)["selection"]["participant_ids"])
     draft = {
         "meals": [
             {
@@ -381,6 +390,7 @@ async def grounded_plan(
                         "ingredients": ["大米100克"],
                         "steps": [recipe_step],
                         "portion_quote": "原食谱供两人食用",
+                        "serving_suggestion": servings,
                     }
                 ],
             }
@@ -399,7 +409,9 @@ async def grounded_plan(
                 "meals": [
                     {
                         "meal_type": meal["meal_type"],
-                        "dishes": [{"file_id": file_id, "chunk_id": chunk_id}],
+                        "dishes": [{
+                            "file_id": file_id, "chunk_id": chunk_id, "serving_suggestion": servings,
+                        }],
                     }
                     for meal in draft["meals"]
                 ],
@@ -465,7 +477,10 @@ async def test_new_reference_binding_requires_complete_breakfast(family_profile_
         await receipt(current[1], context, "search_reference_recipes", hits)
         opened = await service.read_reference_recipe(context, file_id, chunk_id)
         await receipt(current[1], context, "read_reference_recipe", opened)
-        options.append({"recipe_option": opened["recipe_option"]})
+        options.append({
+            "recipe_option": opened["recipe_option"],
+            "serving_suggestion": synthetic_serving_input(current[-1]["participant_ids"]),
+        })
     dishes = options[:1]
     selection = {
         "use_read_recipes": True,
@@ -530,7 +545,7 @@ async def test_read_selection_three_meals_and_dinner_replacement_preserve_other_
     async with current[1]() as db:
         daily = await db.scalar(select(HealthDailyMealPlan).where(HealthDailyMealPlan.family_id == choice["family_id"]))
         assert daily.version == 2
-        assert daily.meal_sources == {
+        assert {meal: daily.meal_sources[meal] for meal in selected} == {
             meal: {"kind": "reference", "id": replacement["preview_id"] if meal == "dinner" else plan["preview_id"]}
             for meal in selected
         }
@@ -1372,6 +1387,7 @@ async def test_catalog_ingredient_codes_drive_reference_recipe_and_purchase_evid
         "meals": [{"meal_type": "breakfast", "dishes": [{
             "file_id": "reference-file", "chunk_id": "reference-chunk",
             "name": "清粥", "ingredients": ["大米100克"], "steps": ["加水煮熟"],
+            "serving_suggestion": synthetic_serving_input(choice["participant_ids"]),
         }]}],
         "purchase_gaps": [{"ingredient": "大米100克", "reason": "no_match", "detail": "配料资料待核对"}],
     })
@@ -2026,7 +2042,8 @@ async def test_reference_legacy_draft_rejection_audit_then_read_selection(family
         draft = {"read_selection": {
             "use_read_recipes": True, "auto_purchase_matches": True,
             "meals": [{"meal_type": "breakfast", "dishes": [
-                {"file_id": "reference-file", "chunk_id": "reference-chunk"},
+                {"file_id": "reference-file", "chunk_id": "reference-chunk",
+                 "serving_suggestion": synthetic_serving_input(current[-1]["participant_ids"])},
             ]}],
             "product_matches": [{"product_id": "rice", "candidate_keys": [reference_candidate_key("大米100克")]}],
         }}
@@ -2399,7 +2416,7 @@ async def test_postgres_reference_plan_keeps_snapshot_and_checks_market(
                         NULL,NULL,NULL,NULL)
             """),
             {
-                "ingredients": json.dumps(["大米 100克", "水 50毫升"]),
+                "ingredients": json.dumps(["大米 100克", "水 50毫升", "生抽 1 勺"]),
                 "steps": json.dumps(["米饭加水压成饼，在锅中煎熟。"]),
                 "image": image_bytes,
                 "image_mime": image_mime,
@@ -2409,7 +2426,8 @@ async def test_postgres_reference_plan_keeps_snapshot_and_checks_market(
         )
         await db.execute(text("""
             INSERT INTO recipe_catalog.reference_recipe_ingredient
-            VALUES ('rice-cake',1,'水 50毫升'),('rice-cake',0,'大米 100克'),('bad',0,'鸡蛋 2个')
+            VALUES ('rice-cake',1,'水 50毫升'),('rice-cake',0,'大米 100克'),('rice-cake',2,'生抽 1 勺'),
+                   ('bad',0,'鸡蛋 2个')
         """))
 
     try:
@@ -2433,10 +2451,10 @@ async def test_postgres_reference_plan_keeps_snapshot_and_checks_market(
         sku["available_quantity"] = 0
         flexible = await service.search_reference_recipes(context, "米饼")
         assert flexible["items"][0]["purchase_status"] == "has_gaps"
-        strict = await service.search_reference_recipes(context, "米饼", market_only=True)
-        assert strict["items"] == []
-        assert strict["coverage_gaps"][0]["reason"] == "market_supply"
-        assert strict["coverage_gaps"][0]["missing_ingredients"] == ["大米 100克"]
+        replay = await service.search_reference_recipes(context, "米饼", market_only=True)
+        assert [row["recipe_id"] for row in replay["items"]] == ["rice-cake"]
+        assert replay["items"][0]["purchase_status"] == "has_gaps"
+        assert "market_only" not in replay
         sku["available_quantity"] = SKU["available_quantity"]
 
         hits = await service.search_reference_recipes(context, "米饼", market_only=True)
@@ -2452,11 +2470,13 @@ async def test_postgres_reference_plan_keeps_snapshot_and_checks_market(
             "meals": [{"meal_type": "breakfast", "dishes": [{
                 "recipe_option": opened["recipe_option"],
                 "serving_suggestion": {
-                    "ingredient_amounts": [{"position": 0, "amount": 80, "unit": "克"}],
-                    "members": [{"member_id": mid, "cooked_grams": 90.0,
-                                 "description": "按实际大小分取米饼",
-                                 "ingredient_amounts": [{"position": 0, "amount": 80.0, "unit": "克"}]}
-                                for mid in current[-1]["participant_ids"]],
+                    "ingredient_amounts": [
+                        {"position": 0, "amount": 80, "unit": "克"},
+                        {"position": 2, "amount": 1, "unit": "勺"},
+                    ],
+                    "members": [
+                        {"member_id": mid, "cooked_grams": 90.0} for mid in current[-1]["participant_ids"]
+                    ],
                 },
             }]}],
         }
@@ -2466,13 +2486,9 @@ async def test_postgres_reference_plan_keeps_snapshot_and_checks_market(
             await service.save_reference_plan(context, await assemble_reference_selection(context, incomplete))
         draft = await assemble_reference_selection(context, choices)
         assert [item.product_id for item in draft.product_matches] == ["rice"]
-        sku["available_quantity"] = 0
-        with pytest.raises(HealthVisionError, match="reference_market_supply_incomplete"):
-            await service.save_reference_plan(context, draft)
-        sku["available_quantity"] = SKU["available_quantity"]
-
+        assert any(gap.ingredient == "生抽 1 勺" for gap in draft.purchase_gaps)
         invalid = deepcopy(choices)
-        invalid["meals"][0]["dishes"][0]["serving_suggestion"]["ingredient_amounts"][0]["position"] = 2
+        invalid["meals"][0]["dishes"][0]["serving_suggestion"]["ingredient_amounts"][0]["position"] = 3
         with pytest.raises(HealthVisionError, match="reference_amounts_invalid"):
             await service.save_reference_plan(context, await assemble_reference_selection(context, invalid))
 
@@ -2504,8 +2520,12 @@ async def test_postgres_reference_plan_keeps_snapshot_and_checks_market(
             ))
             archived = daily_row.archive_meals["breakfast"]["dishes"][0]
             assert archived["member_servings"] == dish["member_servings"]
-            assert "description" not in archived["serving_suggestion"]["members"][0]
-        assert dish["ingredients"] == ["大米 100克", "水 50毫升"] and "约80克" in dish["portion_note"]
+            assert set(archived["serving_suggestion"]["members"][0]) == {"member_id", "cooked_grams"}
+            assert archived["serving_suggestion"]["ingredient_amounts"] == [
+                {"position": 0, "amount": 80, "unit": "克"}
+            ]
+        assert dish["ingredients"] == ["大米 100克", "水 50毫升", "生抽 1 勺"]
+        assert "约80克" in dish["portion_note"] and "生抽" not in dish["portion_note"]
         assert f"煎米饼：{dish['portion_note']}" in output["pairing_summary"]
         image_path = f"/minio/public/reference-recipes/catalog/{digest}.{suffix}"
         assert dish["image_url"] == image_path
@@ -2595,9 +2615,23 @@ async def test_postgres_reference_context_selects_authorized_health_topic(family
             await kb.validate_reference_health_guidance(db, payload["members"], guidance)
 
 async def test_coded_restrictions_on_active_postgres_recipe_catalog(family_profile_http, monkeypatch):
+    await check_catalog_restrictions_and_purchase_gaps(family_profile_http, monkeypatch, with_hard_restrictions=True)
+
+
+async def test_daily_unmatched_catalog_ingredients_can_save_with_legacy_market_flag(family_profile_http, monkeypatch):
+    """无商品匹配且有旧采购标记，仍允许保存原料合格的餐单。"""
+    await check_catalog_restrictions_and_purchase_gaps(family_profile_http, monkeypatch, with_hard_restrictions=False)
+
+
+async def check_catalog_restrictions_and_purchase_gaps(family_profile_http, monkeypatch, *, with_hard_restrictions):
     from yuxi.services.reference_meal_selection_service import assemble_reference_selection
 
-    current = await setup_reference(family_profile_http, monkeypatch, allergens=["花生过敏"])
+    allergens = ["花生过敏"] if with_hard_restrictions else []
+    current = await setup_reference(family_profile_http, monkeypatch, allergens=allergens)
+    if not with_hard_restrictions:
+        monkeypatch.setattr(
+            service, "current_catalog", AsyncMock(return_value={"version": "synthetic-v1", "items": []})
+        )
     client, sessions, users, _, _, selection = current
     monkeypatch.setenv("HEALTH_REFERENCE_RECIPE_SOURCE", "postgres")
     async with sessions.begin() as db:
@@ -2632,6 +2666,8 @@ async def test_coded_restrictions_on_active_postgres_recipe_catalog(family_profi
             ("unclear", "酱料米饼", ["大米 100克", "自制酱 2勺"], [cook]),
             ("extra-sauce", "拌米饼", ["大米 100克", "水 50毫升"], [cook, "淋上自制复合酱后食用。"]),
         ]:
+            if key != "clean" and not with_hard_restrictions:
+                continue
             await db.execute(text("""
                 INSERT INTO recipe_catalog.recipes VALUES
                 (:id, :title, CAST(:ingredients AS jsonb), CAST(:steps AS jsonb), NULL, NULL, NULL, NULL)
@@ -2649,14 +2685,15 @@ async def test_coded_restrictions_on_active_postgres_recipe_catalog(family_profi
         context = await running_context(current, bound.json()["thread_id"], read_products=False)
         rule = (await service.get_reference_context(context))["restriction_verification"]
         assert rule["status"] == "supported_terms"
-        assert rule["food_codes_hash"]
+        assert bool(rule.get("food_codes_hash")) is with_hard_restrictions
         flexible = await service.search_reference_recipes(context, "米饼")
         assert [row["recipe_id"] for row in flexible["items"]] == ["clean"]
         assert flexible["items"][0]["purchase_status"] == "has_gaps"
-        strict = await service.search_reference_recipes(context, "米饼", market_only=True)
-        assert strict["items"] == []
-        assert strict["coverage_gaps"][0]["reason"] == "market_supply"
-        await receipt(sessions, context, "search_reference_recipes", flexible)
+        replay = await service.search_reference_recipes(context, "米饼", market_only=True)
+        assert [row["recipe_id"] for row in replay["items"]] == ["clean"]
+        assert replay["items"][0]["purchase_status"] == "has_gaps"
+        # 恢复旧记录时也不得恢复商城买齐门槛。
+        await receipt(sessions, context, "search_reference_recipes", {**flexible, "market_only": True})
         opened = await service.read_reference_recipe(context, "pg:clean", "recipe_catalog")
         assert opened["recipe_id"] == "clean" and opened["recipe_check"]["name"] == "煎米饼"
         await receipt(sessions, context, "read_reference_recipe", opened)
@@ -2669,15 +2706,15 @@ async def test_coded_restrictions_on_active_postgres_recipe_catalog(family_profi
                 "serving_suggestion": {
                     "ingredient_amounts": portions,
                     "members": [
-                        {"member_id": member, "cooked_grams": 90, "description": "按实际大小分取米饼",
-                         "ingredient_amounts": portions}
+                        {"member_id": member, "cooked_grams": 90}
                         for member in selection["participant_ids"]
                     ],
                 },
             }]}],
         })
         saved = await service.save_reference_plan(context, draft)
-        assert saved["food_restrictions"][0]["code"] == "ING-PEANUT"
+        if with_hard_restrictions:
+            assert saved["food_restrictions"][0]["code"] == "ING-PEANUT"
         await receipt(sessions, context, "save_reference_meal_plan", saved)
         await complete(current, context, saved)
         path = f"/api/family/{selection['family_id']}/daily-meal-plans/{selection['plan_date']}"
@@ -2685,17 +2722,26 @@ async def test_coded_restrictions_on_active_postgres_recipe_catalog(family_profi
         assert displayed.is_success, displayed.text
         body = displayed.json()
         assert body["version"] == 1 and body["meals"][0]["meal"]["dishes"][0]["name"] == "煎米饼"
-        assert body["purchase_options"][0]["items"] == []
+        assert all(not option["items"] for option in body["purchase_options"])
+        assert saved["purchase_gaps"], "空商城匹配也要保留须自备的食材"
         monkeypatch.setattr("yuxi.services.daily_commerce_service.current_catalog", service.current_catalog)
         publish = AsyncMock(side_effect=AssertionError("空商品列表不能发布到商城"))
         monkeypatch.setattr("yuxi.services.daily_commerce_service.commerce_request", publish)
         purchase_path = path + "/meals/breakfast/purchase"
         params = {"version": body["version"]}
         purchase = await client.get(purchase_path, params=params, headers=users["self"])
+        if not with_hard_restrictions:
+            # 菜谱详情从已保存的参考回执展示自备清单，空商品不能进入购买。
+            detail = await client.get(f"{ROOT}/reference-meal-plans/{saved['preview_id']}", headers=users["self"])
+            assert detail.is_success, detail.text
+            assert any(gap["ingredient"] == "大米 100克" for gap in detail.json()["purchase_gaps"])
+            assert purchase.status_code == 409 and purchase.json()["code"] == "dish_stock_missing"
+            publish.assert_not_awaited()
+            return
         assert purchase.is_success, purchase.text
         selection_purchase = purchase.json()["purchase"]
         assert selection_purchase["available"] is False and selection_purchase["items"] == []
-        assert any("暂无已核对" in gap["detail"] for gap in selection_purchase["gaps"])
+        assert any(gap["ingredient"] == "大米 100克" for gap in selection_purchase["gaps"])
         rejected = await client.post(purchase_path, json=params, headers=users["self"])
         assert rejected.status_code == 409 and "dish_stock_missing" in rejected.text
         publish.assert_not_awaited()

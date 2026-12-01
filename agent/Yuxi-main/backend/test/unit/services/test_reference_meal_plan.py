@@ -549,18 +549,22 @@ async def test_reference_context_limits_categories_then_preserves_selected_produ
             return_value=(
                 SimpleNamespace(id="synthetic-run"),
                 SimpleNamespace(
-                    member_id="synthetic-member", conversation_id="synthetic-conversation", initial_planner_selection={},
+                    member_id="synthetic-member",
+                    conversation_id="synthetic-conversation",
+                    initial_planner_selection={},
                 ),
             )
         ),
     )
+
+    member_id = "00000000-0000-4000-8000-000000000001"
     monkeypatch.setattr(
         service,
         "bound_reference_context",
         AsyncMock(
             return_value={
                 "selection": {"family_id": "synthetic-family", "meal_types": ["breakfast"], "plan_date": "2026-11-09"},
-                "members": [],
+                "members": [{"id": member_id, "name": "合成成员", "dietary": {}}],
                 "sources": {},
             }
         ),
@@ -634,7 +638,7 @@ async def test_reference_context_limits_categories_then_preserves_selected_produ
     assert [item["data_issues"] for item in mixed["catalog"]] == [sku["data_issues"], second["data_issues"]]
 
     monkeypatch.setattr(service, "recipe_document", AsyncMock(return_value=document()[("recipe", "chunk")]))
-    value = draft()
+    value = draft(serving_suggestion={"members": [{"member_id": member_id, "cooked_grams": 90}]})
     value.update(
         product_matches=[{"product_id": sku["product_id"], "ingredient_refs": ["大米100克"]}],
         purchase_items=[],
@@ -661,7 +665,7 @@ async def test_reference_context_limits_categories_then_preserves_selected_produ
     assert result["product_matches"][0]["product_id"] == sku["product_id"]
     assert result["product_matches"][0]["skus"][0]["available_quantity"] == 0
 
-    product_value = draft()
+    product_value = draft(serving_suggestion={"members": [{"member_id": member_id, "cooked_grams": 90}]})
     product_value.update(
         product_matches=[{"product_id": sku["product_id"], "ingredient_refs": ["大米100克"]}],
         purchase_items=[],
