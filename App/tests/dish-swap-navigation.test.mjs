@@ -57,7 +57,9 @@ test('grid card reacts to candidate data and emits swap only from its own button
  const render=compile(text.match(/<template>([\s\S]*?)<\/template>\s*<style/)[1])
  const context=()=>({...props,...panel,visibleTypes:panel.visibleTypes.value,dishTitle:d=>d.name,dishKey:d=>d.dish_key,recipeCover:()=>null,localDate:()=>day,$emit:(...args)=>events.push(args)})
  const html=()=>renderToString(createSSRApp({render,setup:context}))
- assert.match(await html(),/换一换/)
+ assert.doesNotMatch(await html(),/换一换/)
+ props.swapEntries=[{mealType:'lunch',dishKey:'dish-1',candidates:[]}]
+ assert.doesNotMatch(await html(),/换一换/)
  props.swapEntries=[{mealType:'lunch',dishKey:'dish-1',candidates:[{candidate_id:'c1'}]}]
  assert.match(await html(),/换一换/)
  const node=render(context(),[])

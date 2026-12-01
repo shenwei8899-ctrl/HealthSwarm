@@ -14,11 +14,15 @@ watch(()=>[props.swapAllowed,props.plan,props.mealTypes],()=>{if(props.swapAllow
 function openDetail(item){if(props.interactive)emit('detail',item)}
 function openDish(item,dishIndex){if(props.interactive)emit('dish',{item,dishIndex})}
 function canSwap(item,dish){
- return props.swapAllowed&&props.plan.date===localDate()&&!props.plan.needs_regeneration?.includes(item.meal_type)&&
-  (dish.origin?.source?.kind==='reference'||dish.origin?.source?.kind==='replacement'&&dish.origin?.anchor?.source?.kind==='reference')
+ if(!props.swapAllowed||props.plan.date!==localDate()||props.plan.needs_regeneration?.includes(item.meal_type))return false
+ const policy=props.plan.roster?.[item.meal_type]
+ if(policy?.execution_locked||['pending','failed'].includes(policy?.status)||item.purchase_ready===false)return false
+ if(typeof dish.swappable==='boolean')return dish.swappable
+ if(dish.origin)return dish.origin.source?.kind==='reference'||dish.origin.source?.kind==='replacement'&&dish.origin.anchor?.source?.kind==='reference'
+ return item.source?.kind==='reference'||item.source?.kind==='selection'&&(dish.recipe_text_source==='original'||!!dish.file_id)
 }
 function swapOptions(item,dish){
- if(!props.interactive||props.plan.date!==localDate()||props.plan.date!==props.swapDate||props.plan.version!==props.swapVersion)return []
+ if(!canSwap(item,dish)||props.plan.date!==props.swapDate||props.plan.version!==props.swapVersion)return []
  return props.swapEntries.find(entry=>entry.mealType===item.meal_type&&entry.dishKey===dishKey(dish))?.candidates||[]
 }
 </script>
@@ -35,7 +39,7 @@ function swapOptions(item,dish){
        <FoodImageSlot :src="recipeCover(dish)?.image_url" :label="dishTitle(dish)" width="100%" height="96px" :radius="12"/>
        <text class="dish-tile-name">{{dishTitle(dish)}}</text>
       </button>
-      <button v-if="canSwap(item,dish)" class="dish-swap" :disabled="busy||swapBusy" :aria-label="'替换'+dishTitle(dish)" @click="$emit('swap',{item,dish,plan})">换一换</button>
+      <button v-if="swapOptions(item,dish).length" class="dish-swap" :disabled="busy||swapBusy" :aria-label="'替换'+dishTitle(dish)" @click="$emit('swap',{item,dish,plan})">换一换</button>
       </view>
      </view>
      <button class="meal-ingredients" :disabled="!interactive" @click="openDetail(item)">查看全部{{names[type]}}食材 <text aria-hidden="true">→</text></button>

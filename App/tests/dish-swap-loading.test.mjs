@@ -88,3 +88,36 @@ test('visible-meal watcher only prefetches displayed dinner and same-meal click 
   assert.equal(h.state.target.status,'empty');assert.deepEqual(h.state.target.candidates,[])
  }finally{stop()}
 })
+
+test('grid card shows swap button only when eligible candidates exist and hides it for empty, formal or locked meals',async()=>{
+ const text=readFileSync(new URL('../src/components/DailyMealPlanCard.vue',import.meta.url),'utf8')
+ const script=text.match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .*$/gm,'')
+ const {computed}=await import('vue')
+ const render=compile(text.match(/<template>([\s\S]*?)<\/template>\s*<style/)[1])
+ async function renderCard(cardPlan,swapEntries=[{mealType:'lunch',dishKey:'d1',candidates:[{candidate_id:'c1'}]}]){
+  const props=reactive({plan:cardPlan,dishGrid:true,workspace:false,compact:false,busy:false,swapBusy:false,interactive:true,swapAllowed:true,swapEntries,swapVersion:3,swapDate:day})
+  const panel=new Function('computed','watch','defineProps','defineEmits','dishKey','localDate','allTypes',script+';return {canSwap,swapOptions,visibleTypes,names,openDish,openDetail}')(computed,()=>{},()=>props,()=>()=>{},d=>d.dish_key,()=>day,['lunch'])
+  const context=()=>({...props,...panel,visibleTypes:panel.visibleTypes.value,dishTitle:d=>d.name,dishKey:d=>d.dish_key,recipeCover:()=>null,localDate:()=>day,$emit:()=>{}})
+  return renderToString(createSSRApp({render,setup:context}))
+ }
+ const makePlan=(sourceKind,dishes,extra={})=>({date:day,version:3,status:'ready',meals:[{meal_type:'lunch',source:{kind:sourceKind,id:'src-1'},meal:{dishes},...(extra.item||{})}],...(extra.plan||{})})
+ assert.doesNotMatch(await renderCard(makePlan('reference',[{dish_key:'d1',name:'丝瓜炒蛋',swappable:true}]),[]),/换一换/)
+ assert.doesNotMatch(await renderCard(makePlan('reference',[{dish_key:'d1',name:'丝瓜炒蛋',swappable:true}]),[{mealType:'lunch',dishKey:'d1',candidates:[]}]),/换一换/)
+ const mixedHtml=await renderCard(
+  makePlan('reference',[{dish_key:'d1',name:'玉米胡萝卜炒虾仁',file_id:'f1',recipe_text_source:'original'},{dish_key:'d2',name:'丝瓜炒蛋',file_id:'f2',recipe_text_source:'original'}]),
+  [{mealType:'lunch',dishKey:'d1',candidates:[{candidate_id:'c1'}]},{mealType:'lunch',dishKey:'d2',candidates:[]}],
+ )
+ assert.match(mixedHtml,/替换玉米胡萝卜炒虾仁/)
+ assert.doesNotMatch(mixedHtml,/替换丝瓜炒蛋/)
+ assert.match(await renderCard(makePlan('reference',[{dish_key:'d1',name:'丝瓜炒蛋',swappable:true}])),/换一换/)
+ assert.doesNotMatch(await renderCard(makePlan('reference',[{dish_key:'d1',name:'丝瓜炒蛋',swappable:false}])),/换一换/)
+ assert.match(await renderCard(makePlan('selection',[{dish_key:'d1',name:'已换菜',swappable:true}])),/换一换/)
+ assert.match(await renderCard(makePlan('reference',[{dish_key:'d1',name:'玉米胡萝卜炒虾仁',file_id:'f1',recipe_text_source:'original'}])),/换一换/)
+ assert.match(await renderCard(makePlan('selection',[{dish_key:'d1',name:'替换菜',file_id:'f2',recipe_text_source:'original'}])),/换一换/)
+ assert.doesNotMatch(await renderCard(makePlan('selection',[{dish_key:'d1',name:'正式配餐菜'}])),/换一换/)
+ assert.doesNotMatch(await renderCard(makePlan('formal',[{dish_key:'d1',name:'正式配餐菜'}])),/换一换/)
+ assert.doesNotMatch(await renderCard(makePlan('reference',[{dish_key:'d1',name:'丝瓜炒蛋',swappable:true}],{plan:{roster:{lunch:{execution_locked:true}}}})),/换一换/)
+ assert.doesNotMatch(await renderCard(makePlan('reference',[{dish_key:'d1',name:'丝瓜炒蛋',swappable:true}],{plan:{roster:{lunch:{status:'pending'}}}})),/换一换/)
+ assert.doesNotMatch(await renderCard(makePlan('reference',[{dish_key:'d1',name:'丝瓜炒蛋',swappable:true}],{item:{purchase_ready:false}})),/换一换/)
+ assert.doesNotMatch(await renderCard(makePlan('reference',[{dish_key:'d1',name:'丝瓜炒蛋',swappable:true}],{plan:{needs_regeneration:['lunch']}})),/换一换/)
+})

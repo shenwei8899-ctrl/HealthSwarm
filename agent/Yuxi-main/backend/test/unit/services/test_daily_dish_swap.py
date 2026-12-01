@@ -430,3 +430,77 @@ async def test_candidate_entry_defers_images_during_current_plan_read(monkeypatc
     assert result == {"date": "2026-11-28", "version": 3, "meals": [], "needs_regeneration": []}
     assert selected.call_args.kwargs == {"meal_type": "breakfast", "dish_key_filter": "rice"}
     media.stored_recipe_image.assert_not_awaited()
+
+
+def test_daily_plan_response_exposes_swappable_without_leaking_origin():
+    """公开餐单响应保留 origin 脱敏，同时下发单菜可换菜布尔标记。"""
+    from yuxi.services.daily_meal_plan_service import daily_plan_response
+
+    plan = {
+        "date": "2026-12-01",
+        "version": 2,
+        "status": "ready",
+        "needs_regeneration": ["dinner"],
+        "roster": {"breakfast": {"execution_locked": True}},
+        "meals": [
+            {
+                "meal_type": "breakfast",
+                "source": {"kind": "reference", "id": "b1", "extra": "hidden"},
+                "meal": {
+                    "dishes": [
+                        {
+                            "dish_key": "b-ref",
+                            "name": "已记餐早餐",
+                            "origin": {"source": {"kind": "reference", "id": "b1"}},
+                            "recipe_image_key": "secret-key",
+                        }
+                    ]
+                },
+            },
+            {
+                "meal_type": "lunch",
+                "source": {"kind": "selection", "id": "l1", "version": 2},
+                "meal": {
+                    "dishes": [
+                        {
+                            "dish_key": "l-ref",
+                            "name": "参考午餐",
+                            "origin": {"source": {"kind": "reference", "id": "r1"}},
+                        },
+                        {
+                            "dish_key": "l-rep",
+                            "name": "已换参考菜",
+                            "origin": {
+                                "source": {"kind": "replacement", "id": "rep1"},
+                                "anchor": {"source": {"kind": "reference", "id": "r1"}},
+                            },
+                        },
+                        {
+                            "dish_key": "l-formal",
+                            "name": "正式配餐菜",
+                            "origin": {"source": {"kind": "formal", "id": "f1"}},
+                        },
+                    ]
+                },
+            },
+            {
+                "meal_type": "dinner",
+                "source": {"kind": "reference", "id": "d1"},
+                "meal": {
+                    "dishes": [
+                        {
+                            "dish_key": "d-stale",
+                            "name": "待重排晚餐",
+                            "origin": {"source": {"kind": "reference", "id": "d1"}},
+                        }
+                    ]
+                },
+            },
+        ],
+    }
+    response = daily_plan_response(plan)
+    by_meal = {m["meal_type"]: m["meal"]["dishes"] for m in response["meals"]}
+    assert all("origin" not in d and "recipe_image_key" not in d for dishes in by_meal.values() for d in dishes)
+    assert by_meal["breakfast"][0]["swappable"] is False
+    assert [d["swappable"] for d in by_meal["lunch"]] == [True, True, False]
+    assert by_meal["dinner"][0]["swappable"] is False
