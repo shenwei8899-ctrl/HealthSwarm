@@ -378,8 +378,43 @@ function messageStatus(message){
   }})
 }
 let disposed=false,visible=true,loading=null,returnFlight=null,epoch=0,pageScope=storageContext(),flowScope=pageScope,draftVersion=0,sendGeneration=0,openingCamera=false,pendingUser=null,submittedDraft=null,desiredType='consultation',restoring=false,suspended=false,loadedDate='',startNewHandled=false
-const swapEnabled=computed(()=>swapVisible.value&&!!profile.value&&pageScope===storageContext()&&todayMenu.verified&&todayMenu.plan?.date===localDate()&&!todayMenu.checking&&!planRunning.value)
-const stopDishSwap=watchDishSwap({client:swapClient,plan:()=>todayMenu.plan,enabled:()=>swapEnabled.value,mealTypes:()=>visibleMessages.value.filter(message=>message.menuView&&verifiedMealView(message)).flatMap(message=>message.planMeals||[])})
+function canPrefetchSwapMeal(plan,item){
+  if(!plan||!item)return false
+  const mealType=item.meal_type
+  if((plan.needs_regeneration||[]).includes(mealType)||item.purchase_ready===false)return false
+  const policy=plan.roster?.[mealType]||{}
+  if(policy.execution_locked||['pending','failed'].includes(policy.status))return false
+  if(item.source?.kind==='formal')return false
+  return (item.meal?.dishes||[]).some(dish=>{
+    if(typeof dish?.swappable==='boolean')return dish.swappable
+    const origin=dish?.origin||{}
+    const anchor=origin?.source?.kind==='replacement'?origin.anchor:origin
+    if(anchor?.source?.kind)return anchor.source.kind==='reference'
+    return item.source?.kind==='reference'||item.source?.kind==='selection'&&(!!dish?.file_id||dish?.recipe_text_source==='original')
+  })
+}
+function swapPrefetchMeals(){
+  const plan=todayMenu.plan
+  if(!plan||plan.status!=='ready'||plan.date!==localDate())return []
+  const eligible=new Set((plan.meals||[]).filter(item=>canPrefetchSwapMeal(plan,item)).map(item=>item.meal_type))
+  if(!eligible.size)return []
+  const opened=[]
+  for(let i=visibleMessages.value.length-1;i>=0;i--){
+    const message=visibleMessages.value[i]
+    if(!message?.menuView||!verifiedMealView(message))continue
+    for(const mealType of message.planMeals||[]){
+      if(eligible.has(mealType)&&!opened.includes(mealType))opened.push(mealType)
+    }
+  }
+  const hour=new Date().getHours()
+  const byTime=hour<10?['breakfast','lunch','dinner']:hour<15?['lunch','dinner','breakfast']:['dinner','lunch','breakfast']
+  for(const mealType of [...byTime,...eligible]){
+    if(eligible.has(mealType)&&!opened.includes(mealType))opened.push(mealType)
+  }
+  return opened
+}
+const swapEnabled=computed(()=>swapVisible.value&&!!profile.value&&pageScope===storageContext()&&todayMenu.verified&&todayMenu.plan?.date===localDate()&&!todayMenu.checking&&todayMenu.phase!=='generating'&&!todayMenuClient.isGenerating()&&!activePlanStatus(todayMenu.plan?.pending?.status)&&!activePlanStatus(todayMenu.pending?.status)&&!planRunning.value)
+const stopDishSwap=watchDishSwap({client:swapClient,plan:()=>todayMenu.plan,enabled:()=>swapEnabled.value,mealTypes:swapPrefetchMeals})
 // UI lifecycle is independent from request epochs and session restoration.
 const entryView=ref({phase:'home',engaged:false,generation:0})
 const textFocusRequested=ref(false),inputFocused=ref(false),composerIntent=ref(false),cameraPending=ref(false)
