@@ -653,7 +653,12 @@ async def read_reference_recipe(context, file_id, chunk_id):
         recipe_products = list(products.values())
         if document.get("recipe_id"):
             recipe_products = skus_for_stocked_products(recipe_products)
-        check = reference_recipe_check(document["content"], recipe_products, policy_version=policy_version)
+        check = reference_recipe_check(
+            document["content"],
+            recipe_products,
+            policy_version=policy_version,
+            meal_type="breakfast" if "breakfast" in (current["selection"].get("meal_types") or ()) else None,
+        )
         if policy_version == FOOD_GROUP_MEAL_POLICY_VERSION and check.get("ingredients"):
             check["food_groups"] = sorted(recipe_food_groups(check["ingredients"]))
         if "name" in check:
@@ -693,7 +698,7 @@ async def read_reference_recipe(context, file_id, chunk_id):
         }
 
 
-def reference_recipe_check(content, products, *, policy_version=None):
+def reference_recipe_check(content, products, *, policy_version=None, meal_type=None):
     """展示完整原文的逐项诊断，商品读取快照不能代替保存时重验。"""
     from yuxi.services.reference_recipe_matching import reference_ingredient_candidates
 
@@ -707,7 +712,7 @@ def reference_recipe_check(content, products, *, policy_version=None):
             "ingredient_matches": [],
         }
     if policy_version == REFERENCE_MEAL_POLICY_VERSION:
-        validate_reference_dish(parsed.name, parsed.ingredients)
+        validate_reference_dish(parsed.name, parsed.ingredients, meal_type=meal_type)
     matches = reference_ingredient_candidates(parsed.ingredients, products)
     return {
         "status": "needs_review"
@@ -739,8 +744,12 @@ def reference_candidate_sku_ids(receipts):
 
 
 def same_reference_document(fresh, receipt):
-    """仅以完整来源字段校验原文，附带诊断不参与授权或原文证明。"""
-    return all(key in receipt and receipt[key] == value for key, value in fresh.items())
+    """仅以完整来源字段校验原文，附带画像/诊断不参与授权或原文证明。"""
+    return all(
+        key in receipt and receipt[key] == value
+        for key, value in fresh.items()
+        if key != "profile"
+    )
 
 
 def dish_eaters_and_rules(meal_dishes, dish, members, food_restrictions=()):

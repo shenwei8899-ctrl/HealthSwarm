@@ -589,3 +589,43 @@ def test_planner_middleware_allows_agent_choice_across_menus_and_locks_selected_
     )
     assert next_missing == [{"file_id": "pg:b2", "chunk_id": CATALOG_SOURCE}]
     assert next_batches == [next_missing]
+
+
+def test_same_reference_document_ignores_profile_and_breakfast_porridge_check():
+    from yuxi.services.reference_meal_composition import REFERENCE_MEAL_POLICY_VERSION
+    from yuxi.services.reference_meal_plan_service import reference_recipe_check, same_reference_document
+
+    fresh = {
+        "scope": "reference_recipe",
+        "file_id": "pg:sweet-potato-porridge",
+        "chunk_id": CATALOG_SOURCE,
+        "kb_id": CATALOG_SOURCE,
+        "recipe_id": "sweet-potato-porridge",
+        "filename": "红薯小米粥.md",
+        "file_hash": "hash_a",
+        "chunks_hash": "chunk_a",
+        "content": "# 红薯小米粥\n## 食材\n- 小米 50克\n- 红薯 100克\n## 做法\n- 煮粥。",
+        "catalog_cover": {"sha256": "0" * 64, "label": "菜谱参考图"},
+        "profile": {
+            "recipe_id": "sweet-potato-porridge",
+            "meal_slots": ("breakfast", "lunch", "dinner"),
+            "dish_role": "staple_light",
+            "cuisine_tags": ("家常菜",),
+        },
+    }
+    # JSON 往返后 profile 内 tuple 变 list，仍必须通过原文回执一致校验
+    roundtripped = json.loads(json.dumps(fresh, ensure_ascii=False))
+    assert same_reference_document(fresh, roundtripped) is True
+    # 历史会话回执不含 profile 字段也必须兼容通过
+    legacy_receipt = {k: v for k, v in roundtripped.items() if k != "profile"}
+    assert same_reference_document(fresh, legacy_receipt) is True
+    # 真正篡改正文或哈希仍必须拦截
+    tampered = {**roundtripped, "content": roundtripped["content"] + "\n- 花生 10克"}
+    assert same_reference_document(fresh, tampered) is False
+
+    # 早餐语境下 read_reference_recipe 校验允许小米粥，午晚餐仍拦截
+    porridge = "# 小米粥\n## 食材\n- 小米 80克\n- 水 600毫升\n## 做法\n- 熬煮成粥。"
+    ok = reference_recipe_check(porridge, [], policy_version=REFERENCE_MEAL_POLICY_VERSION, meal_type="breakfast")
+    assert ok["name"] == "小米粥"
+    with pytest.raises(HealthVisionError, match="自行准备"):
+        reference_recipe_check(porridge, [], policy_version=REFERENCE_MEAL_POLICY_VERSION, meal_type="lunch")
