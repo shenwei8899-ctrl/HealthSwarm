@@ -57,7 +57,7 @@ from yuxi.services.reference_recipe_variety import validate_variety, variety_con
 from yuxi.services.exclusive_plan_types import EXCLUSIVE_PLAN_DAYS
 from yuxi.storage.postgres.models_health import HealthRecipeTranslation
 
-REFERENCE_POLICY = {"version": "exclusive-week-v1", "hash": "exclusive-week-v3", "day_count": EXCLUSIVE_PLAN_DAYS}
+REFERENCE_POLICY = {"version": "exclusive-week-v1", "hash": "exclusive-week-v4", "day_count": EXCLUSIVE_PLAN_DAYS}
 TIER_TARGETS = {
     "economy": "以较低食材费用为目标",
     "standard": "以适中食材费用为目标",

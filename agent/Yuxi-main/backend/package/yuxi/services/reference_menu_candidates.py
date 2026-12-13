@@ -100,13 +100,22 @@ def reference_menu_options(
     if not gaps:
         products = list(islice(product(*by_meal.values()), _COMBINATION_BUDGET))
         if ranked_by_meal and profiles:
-            # 优先全天跨餐零重复菜品，并保持原餐次骨架排序靠前
-            products.sort(
-                key=lambda picked: (
-                    len({dish["file_id"] for meal in picked for dish in meal})
-                    != sum(len(meal) for meal in picked),
-                )
-            )
+            def _day_diversity_key(picked):
+                all_dishes = [dish for meal in picked for dish in meal]
+                has_dup_dish = len({dish["file_id"] for dish in all_dishes}) != len(all_dishes)
+                veg_mains: list[str] = []
+                for dish in all_dishes:
+                    prof = profiles.get(dish["file_id"])
+                    if not prof or prof.get("dish_role") not in {"vegetable", "cold_side"}:
+                        continue
+                    mains = prof.get("main_ingredients") or ()
+                    if mains:
+                        veg_mains.append(str(mains[0]))
+                veg_dup_count = len(veg_mains) - len(set(veg_mains))
+                return (has_dup_dish, veg_dup_count)
+
+            # 优先全天跨餐零重复菜品，其次优先跨餐主蔬菜不重复，并保持原餐次骨架排序靠前
+            products.sort(key=_day_diversity_key)
         else:
             products.sort(key=lambda picked: -len({dish["file_id"] for meal in picked for dish in meal}))
         for picked in products:

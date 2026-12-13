@@ -312,7 +312,9 @@ def score_dish_profile(
 
     # 3. 餐次轻重倾向
     if meal_type == "breakfast":
-        if role in {"staple_light", "protein_light"}:
+        if role == "protein_light":
+            score += 4
+        elif role == "staple_light":
             score += 3
         if heaviness == "light":
             score += 2
@@ -362,8 +364,7 @@ def score_dish_profile(
         if profile.get("is_spicy") or heaviness == "heavy" or "炸" in methods:
             score -= 5
 
-    # 保留微弱文本分作同档细化（截断避免覆盖结构化主权重）
-    score += max(-2, min(2, fallback_text_score))
+    # 有结构化画像时不再叠加旧关键词白名单文本分（避免菠菜/虾仁/西兰花等硬编码偏置）
     return score
 
 
@@ -375,13 +376,13 @@ def table_skeleton_for_meal(meal_type: str, shared_count: int) -> dict:
         if shared_count == 2:
             return {
                 "meal_type": "breakfast",
-                "slots": ["staple_light", "protein_light|cold_side|vegetable"],
+                "slots": ["staple_light", "protein_light|cold_side|soup"],
                 "max_heavy": 0,
                 "max_soup": 1,
             }
         return {
             "meal_type": "breakfast",
-            "slots": ["staple_light", "protein_light", "vegetable|cold_side|soup"],
+            "slots": ["staple_light", "protein_light", "cold_side|soup|vegetable"],
             "max_heavy": 0,
             "max_soup": 1,
         }
@@ -414,8 +415,8 @@ def describe_table_skeleton(meal_type: str, shared_count: int) -> str:
         if shared_count <= 1:
             return "清淡早餐简餐（主食或轻蛋白 1 样，不安排大荤重口菜）"
         if shared_count == 2:
-            return "清淡快手早餐：1 样主食（粥/面/包/燕麦等）+ 1 样轻蛋白或爽口小菜，严禁重口大荤"
-        return f"清淡均衡早餐（{shared_count} 样）：主食 + 蛋/轻蛋白 + 快手素菜或清淡小菜，严禁重口大荤与耗时炖菜"
+            return "清淡快手早餐：1 样主食（粥/面/包/燕麦等）+ 1 样轻蛋白（蛋/豆制品优先）或爽口配粥小菜/轻汤，禁止双主食与重口大荤"
+        return f"清淡均衡早餐（{shared_count} 样）：主食 + 蛋/轻蛋白 + 爽口配粥小菜或轻汤，禁止双主食、重口大荤与耗时炖菜"
     label = "午餐" if meal_type == "lunch" else "晚餐（整体更偏清淡适中）"
     if shared_count <= 1:
         return f"{label}简餐 1 道，优先一体主食或荤素搭配菜"
@@ -501,8 +502,12 @@ def meal_skeleton_issues(
     roles = [p["dish_role"] for _, p in profs]
     count = len(shared_dishes)
     if meal_type == "breakfast":
-        if count >= 2 and not any(r in {"staple_light", "protein_light"} for r in roles):
-            issues.append("早餐缺少主食或轻蛋白搭配")
+        if count >= 2:
+            staple_count = sum(1 for r in roles if r == "staple_light")
+            if staple_count == 0:
+                issues.append("早餐缺少清淡主食（粥/面/包/燕麦等）")
+            elif staple_count > 1:
+                issues.append("早餐主食超过 1 样，请搭配轻蛋白或清爽配粥小菜/轻汤")
     else:
         if count >= 2:
             if not any(r in _VEG_ROLES for r in roles) and not any(r == "soup" for r in roles):
@@ -529,7 +534,9 @@ def score_meal_combination(
         if "staple_light" in roles:
             skeleton_bonus += 6
         if "protein_light" in roles:
-            skeleton_bonus += 5
+            skeleton_bonus += 8
+        elif any(r in {"cold_side", "soup", "vegetable"} for r in roles):
+            skeleton_bonus += 3
         if len(dishes) >= 3 and any(r in _VEG_ROLES for r in roles):
             skeleton_bonus += 4
         if all((p and p["heaviness"] == "light") for p in profs):

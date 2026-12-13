@@ -43,6 +43,8 @@ from yuxi.services.reference_recipe_variety import (
 )
 
 BUCKET_ORDER = ("breakfast", "protein", "vegetable", "staple_dish")
+_VEG_DISH_ROLES = frozenset({"vegetable", "cold_side"})
+_PROTEIN_DISH_ROLES = frozenset({"protein_main", "protein_light"})
 _BREAKFAST_RE = re.compile(
     r"早餐|粥|燕麦|鸡蛋|水煮蛋|荷包蛋|蒸蛋|蛋羹|炒蛋|摊蛋|煎蛋|牛奶|豆浆|酸奶|"
     r"三明治|吐司|面包|馒头|包子|花卷|玉米|红薯|紫薯|山药|南瓜羹|杂粮糊|"
@@ -239,6 +241,14 @@ def build_safe_recipe_pool(
     return pool
 
 
+def _primary_main_ingredient(item: dict | None, profile: dict | None = None) -> str | None:
+    prof = profile if profile is not None else (item.get("profile") if isinstance(item, dict) else None)
+    if not prof:
+        return None
+    mains = prof.get("main_ingredients") or ()
+    return str(mains[0]) if mains else None
+
+
 def select_bucketed_candidates(
     pool: list[dict],
     tier: str,
@@ -275,24 +285,120 @@ def select_bucketed_candidates(
     ordered = sorted(pool, key=sort_key)
     bucket_lists: dict[str, list[dict]] = {b: [] for b in BUCKET_ORDER}
     bucket_seen_names: dict[str, set[str]] = {b: set() for b in BUCKET_ORDER}
+    has_profiles = any(item.get("profile") is not None for item in ordered)
 
-    for item in ordered:
-        nkey = recipe_name_key(item["name"]) or item["file_id"]
-        for b in item["buckets"]:
-            if len(bucket_lists[b]) < per_bucket and nkey not in bucket_seen_names[b]:
+    if has_profiles:
+        # 1. 早餐桶按角色分层配额，防止主食挤爆或虾/蛋单一食材刷屏
+        if per_bucket >= 12:
+            bf_quotas = (
+                ({"staple_light"}, 12, lambda m: 3 if m == "鸡蛋" else 2),
+                ({"protein_light"}, 10, lambda m: 5 if m == "鸡蛋" else (2 if m == "虾" else 3)),
+                ({"cold_side", "soup", "vegetable"}, 4, lambda _m: 1),
+            )
+            bf_total_cap = 26
+        else:
+            staple_q = max(1, per_bucket // 2)
+            prot_q = max(1, (per_bucket * 4) // 10)
+            side_q = max(1, per_bucket - staple_q - prot_q)
+            bf_quotas = (
+                ({"staple_light"}, staple_q, lambda m: 3 if m == "鸡蛋" else 2),
+                ({"protein_light"}, prot_q, lambda m: 5 if m == "鸡蛋" else (2 if m == "虾" else 3)),
+                ({"cold_side", "soup", "vegetable"}, side_q, lambda _m: 1),
+            )
+            bf_total_cap = per_bucket
+
+        bf_ordered = [item for item in ordered if "breakfast" in item["buckets"]]
+        for roles, quota, cap_fn in bf_quotas:
+            chosen_role: list[dict] = []
+            role_main_counts: Counter = Counter()
+            # 首轮带主食材上限
+            for item in bf_ordered:
+                if len(chosen_role) >= quota:
+                    break
+                prof = item.get("profile")
+                if not prof or prof.get("dish_role") not in roles:
+                    continue
+                nkey = recipe_name_key(item["name"]) or item["file_id"]
+                if nkey in bucket_seen_names["breakfast"]:
+                    continue
+                primary = _primary_main_ingredient(item, prof)
+                if primary and role_main_counts[primary] >= cap_fn(primary):
+                    continue
+                chosen_role.append(item)
+                bucket_seen_names["breakfast"].add(nkey)
+                if primary:
+                    role_main_counts[primary] += 1
+            # 次轮放宽主食材上限补齐（兼容多重过敏窄池家庭）
+            if len(chosen_role) < quota:
+                for item in bf_ordered:
+                    if len(chosen_role) >= quota:
+                        break
+                    prof = item.get("profile")
+                    if not prof or prof.get("dish_role") not in roles:
+                        continue
+                    nkey = recipe_name_key(item["name"]) or item["file_id"]
+                    if nkey in bucket_seen_names["breakfast"]:
+                        continue
+                    chosen_role.append(item)
+                    bucket_seen_names["breakfast"].add(nkey)
+            bucket_lists["breakfast"].extend(chosen_role)
+        # 若某一角色池不足，用其他合规早餐补足总量
+        if len(bucket_lists["breakfast"]) < bf_total_cap:
+            for item in bf_ordered:
+                if len(bucket_lists["breakfast"]) >= bf_total_cap:
+                    break
+                nkey = recipe_name_key(item["name"]) or item["file_id"]
+                if nkey not in bucket_seen_names["breakfast"]:
+                    bucket_lists["breakfast"].append(item)
+                    bucket_seen_names["breakfast"].add(nkey)
+
+        # 2. 午晚餐三桶按主食材上限精选（避免同食材垄断候选桶），不足时自动回退补足
+        bucket_main_caps = {
+            "protein": lambda m: 2 if m == "虾" else 3,
+            "vegetable": lambda _m: 2,
+            "staple_dish": lambda _m: 2,
+        }
+        bucket_main_counts: dict[str, Counter] = {b: Counter() for b in ("protein", "vegetable", "staple_dish")}
+        for item in ordered:
+            nkey = recipe_name_key(item["name"]) or item["file_id"]
+            primary = _primary_main_ingredient(item)
+            for b in item["buckets"]:
+                if b == "breakfast":
+                    continue
+                if len(bucket_lists[b]) >= per_bucket or nkey in bucket_seen_names[b]:
+                    continue
+                if primary and bucket_main_counts[b][primary] >= bucket_main_caps[b](primary):
+                    continue
                 bucket_lists[b].append(item)
                 bucket_seen_names[b].add(nkey)
-
-    # 仅在没有结构化画像（旧知识库）且早餐桶偏少时才温和补足；有画像时严禁把午晚硬菜塞进早餐桶
-    has_profiles = any(item.get("profile") is not None for item in ordered)
-    if not has_profiles and len(bucket_lists["breakfast"]) < min(14, len(ordered)):
+                if primary:
+                    bucket_main_counts[b][primary] += 1
+        # 次轮补足未满的桶
         for item in ordered:
-            if len(bucket_lists["breakfast"]) >= per_bucket:
-                break
             nkey = recipe_name_key(item["name"]) or item["file_id"]
-            if nkey not in bucket_seen_names["breakfast"] and item["safe_for_all"]:
-                bucket_lists["breakfast"].append(item)
-                bucket_seen_names["breakfast"].add(nkey)
+            for b in item["buckets"]:
+                if b == "breakfast":
+                    continue
+                if len(bucket_lists[b]) < per_bucket and nkey not in bucket_seen_names[b]:
+                    bucket_lists[b].append(item)
+                    bucket_seen_names[b].add(nkey)
+    else:
+        for item in ordered:
+            nkey = recipe_name_key(item["name"]) or item["file_id"]
+            for b in item["buckets"]:
+                if len(bucket_lists[b]) < per_bucket and nkey not in bucket_seen_names[b]:
+                    bucket_lists[b].append(item)
+                    bucket_seen_names[b].add(nkey)
+
+        # 仅在没有结构化画像（旧知识库）且早餐桶偏少时才温和补足；有画像时严禁把午晚硬菜塞进早餐桶
+        if len(bucket_lists["breakfast"]) < min(14, len(ordered)):
+            for item in ordered:
+                if len(bucket_lists["breakfast"]) >= per_bucket:
+                    break
+                nkey = recipe_name_key(item["name"]) or item["file_id"]
+                if nkey not in bucket_seen_names["breakfast"] and item["safe_for_all"]:
+                    bucket_lists["breakfast"].append(item)
+                    bucket_seen_names["breakfast"].add(nkey)
 
     selected_by_id: dict[str, dict] = {}
     for b in BUCKET_ORDER:
@@ -348,6 +454,7 @@ def _build_llm_prompt_and_payload(
                     "dish_role": c["profile"]["dish_role"],
                     "heaviness": c["profile"]["heaviness"],
                     "cuisines": list(c["profile"]["cuisine_tags"]),
+                    "main_ingredients": list(c["profile"]["main_ingredients"]),
                 }
                 if c.get("profile")
                 else {}
@@ -371,10 +478,12 @@ def _build_llm_prompt_and_payload(
         "1. 结合家庭成员的年龄段(age_band)、慢病(conditions)、饮食目标(goals)、菜系与口味偏好及医嘱提示，"
         "做到荤素搭配、做法合理（控糖严禁高糖甜品糖醋菜、控压避腌腊重盐、痛风避浓肉骨汤与内脏、老人儿童优选蒸煮软烂）。\n"
         "2. 每餐必须精确包含 meal_shared_counts 要求数量的共用菜（alternative_for 为空数组，"
-        "replaces_file_id 为 null）。早餐只能从 meal_slots 含 breakfast（或 breakfast 桶）的清淡主食/蛋奶轻蛋白/爽口小菜中选择，"
-        "严禁大荤重口油腻菜；午餐与晚餐兼顾蛋白主菜与素菜（晚餐偏清淡），同餐主食材不撞车，最多 1 汤、最多 1 重口菜。\n"
-        "3. 去重规则：同一天三餐内菜品不重复；相邻两天（第 d 天与第 d+1 天）同一道菜不得连续出现；"
-        "7天内午晚餐同一道菜最多出现 2 次，早餐基础菜最多出现 3 次。\n"
+        "replaces_file_id 为 null）。早餐只能从 meal_slots 含 breakfast（或 breakfast 桶）的菜品中选择，"
+        "且早餐≥2道时必须搭配「1 样清淡主食(staple_light) + 1 样轻蛋白(protein_light，优先)或清爽配粥小菜/轻汤(cold_side/soup)」，"
+        "严禁双主食、严禁大荤重口油腻菜；午餐与晚餐兼顾蛋白主菜与素菜（晚餐偏清淡），同餐主食材(main_ingredients)不撞车，最多 1 汤、最多 1 重口菜。\n"
+        "3. 去重与食材多样化规则：同一天三餐内菜品不重复且同一核心主蔬菜（如菠菜、西兰花、青菜等）不跨餐重复；"
+        "相邻两天（第 d 天与第 d+1 天）同一道菜不得连续出现；7天内午晚餐同一道菜最多出现 2 次，早餐基础菜最多出现 3 次；"
+        "7天内同一核心主蔬菜最多出现 2 次，同一核心主蛋白（如虾、鸡肉、猪肉、牛肉、鱼等）最多出现 3–4 次（鸡蛋可放宽至 5 次），确保一周食材丰富轮换。\n"
         "4. 个人替代菜规则：优先选择无 requires_alternative_for 的全员安全菜；若选用含 "
         "requires_alternative_for 的共用菜，必须在该餐额外追加一道无冲突的替代菜，其 alternative_for "
         "设为该受限成员列表，replaces_file_id 设为被替代共用菜的 file_id。\n"
@@ -486,6 +595,7 @@ def _repair_and_finalize_week(
     finalized_days: list[tuple[int, str, list[dict]]] = []
     history: list[tuple[str, str, list[dict]]] = []
     week_counts: Counter = Counter()
+    week_main_counts: Counter = Counter()
     prev_day_keys: set[str] = set()
 
     for entry in existing_entries:
@@ -496,6 +606,17 @@ def _repair_and_finalize_week(
         history.append((selection_base["family_id"], d_date, d_meals))
         day_k = set().union(*(dish_keys(d) for m in d_meals for d in m["dishes"]))
         week_counts.update(day_k)
+        for m in d_meals:
+            for d in m["dishes"]:
+                if d.get("alternative_for"):
+                    continue
+                prof = profiles_by_id.get(str(d.get("file_id") or ""))
+                primary = _primary_main_ingredient(None, prof)
+                if prof and primary:
+                    if prof["dish_role"] in _VEG_DISH_ROLES:
+                        week_main_counts[("veg", primary)] += 1
+                    elif prof["dish_role"] in _PROTEIN_DISH_ROLES:
+                        week_main_counts[("protein", primary)] += 1
         prev_day_keys = day_k
 
     for day_no in range(len(existing_entries) + 1, day_count + 1):
@@ -509,6 +630,7 @@ def _repair_and_finalize_week(
         }
 
         today_keys: set[str] = set()
+        day_veg_mains: set[str] = set()
         day_meals: list[dict] = []
 
         # 按天微调桶内轮换起点，使确定性兜底与补位在 7 天间自然错峰
@@ -556,7 +678,25 @@ def _repair_and_finalize_week(
             chosen_shared: list[dict] = []
             chosen_alts: list[dict] = []
 
-            def try_accept_shared(cand: dict, *, strict_collision: bool = True) -> bool:
+            def record_shared_main(prof: dict | None) -> None:
+                if not prof:
+                    return
+                primary = _primary_main_ingredient(None, prof)
+                if not primary:
+                    return
+                role = prof.get("dish_role")
+                if role in _VEG_DISH_ROLES:
+                    day_veg_mains.add(primary)
+                    week_main_counts[("veg", primary)] += 1
+                elif role in _PROTEIN_DISH_ROLES:
+                    week_main_counts[("protein", primary)] += 1
+
+            def try_accept_shared(
+                cand: dict,
+                *,
+                strict_collision: bool = True,
+                strict_ingredient_cap: bool = True,
+            ) -> bool:
                 keys = dish_keys(cand)
                 if keys & (today_keys | prev_day_keys):
                     return False
@@ -571,7 +711,28 @@ def _repair_and_finalize_week(
                     trial = [*chosen_shared, {"file_id": cand["file_id"]}]
                     if meal_dishes_collision_reason(trial, profiles_by_id):
                         return False
-                # 最后一个槽位时确保餐桌骨架完整（早餐至少含主食或轻蛋白；午晚≥2道须含素菜与蛋白）
+                # 同日主蔬菜不重复 + 整周主食材频次上限（菜谱池受限时自动通过阶梯回退放宽）
+                if strict_ingredient_cap and prof is not None:
+                    primary = _primary_main_ingredient(cand, prof)
+                    if primary:
+                        role = prof.get("dish_role")
+                        if role in _VEG_DISH_ROLES:
+                            if primary in day_veg_mains or week_main_counts[("veg", primary)] >= 2:
+                                return False
+                        elif role in _PROTEIN_DISH_ROLES:
+                            protein_cap = 5 if primary == "鸡蛋" else (3 if primary == "虾" else 4)
+                            if week_main_counts[("protein", primary)] >= protein_cap:
+                                return False
+                # 早餐提前禁止双主食，防止前序槽位堆叠两个 staple_light
+                if profiles_by_id and meal_type == "breakfast" and prof is not None and needed_shared >= 2:
+                    existing_bf_roles = [
+                        profiles_by_id[d["file_id"]]["dish_role"]
+                        for d in chosen_shared
+                        if d["file_id"] in profiles_by_id
+                    ]
+                    if prof["dish_role"] == "staple_light" and "staple_light" in existing_bf_roles:
+                        return False
+                # 最后一个槽位时确保餐桌骨架完整（早餐严格 1 主食 + 非主食；午晚≥2道须含素菜与蛋白）
                 if profiles_by_id and len(chosen_shared) + 1 == needed_shared and needed_shared >= 2:
                     roles = [
                         profiles_by_id[d["file_id"]]["dish_role"]
@@ -580,8 +741,10 @@ def _repair_and_finalize_week(
                     ]
                     if prof is not None:
                         roles.append(prof["dish_role"])
-                    if meal_type == "breakfast" and not any(r in {"staple_light", "protein_light"} for r in roles):
-                        return False
+                    if meal_type == "breakfast":
+                        staple_count = sum(1 for r in roles if r == "staple_light")
+                        if staple_count != 1:
+                            return False
                     if meal_type != "breakfast":
                         if not any(r in {"vegetable", "cold_side"} for r in roles) and (
                             needed_shared >= 3 or "soup" not in roles
@@ -592,6 +755,7 @@ def _repair_and_finalize_week(
                 if not cand["conflicted_members"]:
                     chosen_shared.append(_candidate_to_dish(cand))
                     today_keys.update(keys)
+                    record_shared_main(prof)
                     return True
                 needed_mids = list(cand["conflicted_members"])
                 if len(needed_mids) >= len(all_diner_ids):
@@ -631,6 +795,7 @@ def _repair_and_finalize_week(
                 )
                 today_keys.update(keys)
                 today_keys.update(dish_keys(alt_cand))
+                record_shared_main(prof)
                 return True
 
             for fid in proposed_shared_ids:
@@ -640,19 +805,29 @@ def _repair_and_finalize_week(
                 if cand is not None:
                     try_accept_shared(cand)
 
-            # 对缺失槽位按餐次骨架顺位补位；早餐严禁回退午晚大荤池
+            # 对缺失槽位按餐次骨架顺位补位；早餐优先 1 轻主食 + 1 轻蛋白（次选配粥凉菜/轻汤），严禁回退午晚大荤池
             if meal_type == "breakfast":
                 bf_roles = (
-                    ("staple_light",),
-                    ("protein_light",),
-                    ("vegetable", "cold_side", "soup"),
-                    ("staple_light", "protein_light", "vegetable", "cold_side"),
+                    (("staple_light",), ("protein_light", "cold_side", "soup", "vegetable")),
+                    (("protein_light",), ("cold_side", "soup", "vegetable")),
+                    (("cold_side", "soup", "vegetable"), ("protein_light",)),
+                    (("protein_light", "cold_side", "soup", "vegetable"), ("staple_light",)),
                 )
                 slot_sequences = [
-                    [c for c in meal_pool if c.get("profile") and c["profile"]["dish_role"] in roles]
-                    + [c for c in rot_buckets.get("breakfast", []) if c in meal_pool]
+                    [
+                        c
+                        for c in rot_buckets.get("breakfast", [])
+                        if c in meal_pool and c.get("profile") and c["profile"]["dish_role"] in primary_roles
+                    ]
+                    + [c for c in meal_pool if c.get("profile") and c["profile"]["dish_role"] in primary_roles]
+                    + [
+                        c
+                        for c in rot_buckets.get("breakfast", [])
+                        if c in meal_pool and c.get("profile") and c["profile"]["dish_role"] in secondary_roles
+                    ]
+                    + [c for c in meal_pool if c.get("profile") and c["profile"]["dish_role"] in secondary_roles]
                     + meal_pool
-                    for roles in bf_roles
+                    for primary_roles, secondary_roles in bf_roles
                 ]
             else:
                 main_slots = [
@@ -671,9 +846,28 @@ def _repair_and_finalize_week(
 
             while len(chosen_shared) < needed_shared:
                 slot_idx = len(chosen_shared)
-                search_sequence = slot_sequences[slot_idx % len(slot_sequences)]
+                if meal_type == "breakfast" and profiles_by_id:
+                    has_staple = any(
+                        profiles_by_id.get(d["file_id"], {}).get("dish_role") == "staple_light"
+                        for d in chosen_shared
+                    )
+                    if not has_staple:
+                        search_sequence = slot_sequences[0]
+                    elif not any(
+                        profiles_by_id.get(d["file_id"], {}).get("dish_role") == "protein_light"
+                        for d in chosen_shared
+                    ):
+                        search_sequence = slot_sequences[1]
+                    else:
+                        search_sequence = slot_sequences[2]
+                else:
+                    search_sequence = slot_sequences[slot_idx % len(slot_sequences)]
                 filled = False
-                for strict_collision in (True, False):
+                for strict_collision, strict_ingredient_cap in (
+                    (True, True),
+                    (True, False),
+                    (False, False),
+                ):
                     for allow_partial in (False, True):
                         for max_used in range(repeat_limit):
                             for cand in search_sequence:
@@ -681,7 +875,11 @@ def _repair_and_finalize_week(
                                     continue
                                 if any(week_counts[k] > max_used for k in dish_keys(cand)):
                                     continue
-                                if try_accept_shared(cand, strict_collision=strict_collision):
+                                if try_accept_shared(
+                                    cand,
+                                    strict_collision=strict_collision,
+                                    strict_ingredient_cap=strict_ingredient_cap,
+                                ):
                                     filled = True
                                     break
                             if filled:

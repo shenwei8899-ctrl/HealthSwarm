@@ -629,3 +629,285 @@ def test_same_reference_document_ignores_profile_and_breakfast_porridge_check():
     assert ok["name"] == "小米粥"
     with pytest.raises(HealthVisionError, match="自行准备"):
         reference_recipe_check(porridge, [], policy_version=REFERENCE_MEAL_POLICY_VERSION, meal_type="lunch")
+
+
+def test_v2_profiles_breakfast_cleanup_and_13_fixes():
+    profiles = bundled_recipe_profiles()
+    assert len(profiles) == 1020
+    assert all(p["profile_version"] == 2 for p in profiles.values())
+    assert all(p["content_hash"] != "pending_pg_sync" for p in profiles.values())
+
+    # 午晚餐热炒/蒜蓉/蚝油/上汤青菜已彻底移出早餐
+    for stir_fry_veg in (
+        "garlic-spinach",
+        "lxj-home-104",          # 蒜泥菠菜
+        "spinach-superior-soup", # 上汤菠菜
+        "garlic-broccoli",
+        "garlic-water-spinach",
+        "lxj-home-112",          # 清炒菜心
+        "stir-fried-romaine",    # 清炒油麦菜
+        "oyster-sauce-lettuce",  # 蚝油生菜
+    ):
+        p = profiles[stir_fry_veg]
+        assert "breakfast" not in p["meal_slots"], stir_fry_veg
+        assert "lunch" in p["meal_slots"] and "dinner" in p["meal_slots"]
+
+    # 13 处误分类精准修正
+    assert profiles["lxj-snack-5"]["is_meal_dish"] is False
+    assert profiles["lxj-snack-5"]["non_meal_category"] == "snack"
+    assert profiles["xj-38"]["is_meal_dish"] is False
+    assert profiles["xj-38"]["non_meal_category"] == "dessert_sweet"
+    for snail_id in ("min-35", "xiang2-21"):
+        assert profiles[snail_id]["dish_role"] == "protein_main"
+        assert profiles[snail_id]["meal_slots"] == ("lunch", "dinner")
+    assert profiles["lxj-home-90"]["heaviness"] == "medium"
+    assert profiles["lxj-home-90"]["meal_slots"] == ("lunch", "dinner")
+    for bread_id in ("min-39", "sesame-flatbread", "pumpkin-pancake", "shan-33"):
+        assert profiles[bread_id]["dish_role"] == "staple_light"
+        assert "breakfast" in profiles[bread_id]["meal_slots"]
+    for main_staple_id in ("sesame-sauce-cold-noodles", "yam-wood-ear-multigrain-rice", "multigrain-rice"):
+        assert profiles[main_staple_id]["dish_role"] == "staple_main"
+        assert profiles[main_staple_id]["meal_slots"] == ("lunch", "dinner")
+    for no_bf_id in ("dian-35", "dian-38", "kb-file_c24326fa68d84096a2c7da036d78a8f8", "lxj-home-117"):
+        assert "breakfast" not in profiles[no_bf_id]["meal_slots"]
+
+    # 用户明确保留在早餐的 4 道主食 + 白名单清淡配粥小菜保持到位
+    for kept_bf in ("dian-1", "oat-brown-rice", "db-31", "xj-37"):
+        assert profiles[kept_bf]["dish_role"] == "staple_light"
+        assert "breakfast" in profiles[kept_bf]["meal_slots"]
+    assert "breakfast" in profiles["steamed-pumpkin"]["meal_slots"]
+    for cold_side_id in ("lxj-home-93", "lxj-home-94", "lxj-home-95"):
+        assert profiles[cold_side_id]["dish_role"] == "cold_side"
+        assert "breakfast" in profiles[cold_side_id]["meal_slots"]
+    # 鸡蛋类主食材识别不再被清洗表误删
+    for egg_id in ("steamed-egg-custard", "plain-steamed-egg-custard", "tomato-scrambled-eggs"):
+        assert "鸡蛋" in profiles[egg_id]["main_ingredients"]
+
+
+def test_profile_scoring_ignores_legacy_keyword_bias_and_forbids_double_staple_breakfast():
+    from yuxi.services.reference_meal_profile_engine import score_meal_combination
+
+    rules = summarize_member_dietary_rules(
+        [{"id": "m1", "goals": ["饮食均衡"], "dietary": {"cuisines": ["家常菜"], "tastePreferences": ["清淡"]}}]
+    )
+    spinach_prof = {
+        "is_meal_dish": True, "is_herbal_therapy": False, "meal_slots": ("lunch", "dinner"),
+        "dish_role": "vegetable", "heaviness": "light", "prep_time_band": "quick",
+        "cuisine_tags": ("家常菜",), "flavor_tags": ("清淡",), "cooking_methods": ("炒",),
+        "main_ingredients": ("菠菜",), "is_high_sugar": False, "is_high_sodium": False,
+        "is_high_purine": False, "is_spicy": False,
+    }
+    lettuce_prof = {**spinach_prof, "main_ingredients": ("青菜油菜",)}
+    # 有画像时不再叠加 legacy 文本分偏置
+    assert score_dish_profile(spinach_prof, "lunch", rules, fallback_text_score=2) == score_dish_profile(
+        lettuce_prof, "lunch", rules, fallback_text_score=0
+    )
+    # 无画像回退旧文本分仍保持兼容
+    assert score_dish_profile(None, "lunch", rules, fallback_text_score=2) == 2
+
+    # 早餐禁止双主食，且「轻主食 + 轻蛋白」组合评分高于「轻主食 + 配粥凉菜」
+    bf_profiles = {
+        "pg:s1": {**spinach_prof, "meal_slots": ("breakfast",), "dish_role": "staple_light", "main_ingredients": ("南瓜",)},
+        "pg:s2": {**spinach_prof, "meal_slots": ("breakfast",), "dish_role": "staple_light", "main_ingredients": ("玉米",)},
+        "pg:p1": {**spinach_prof, "meal_slots": ("breakfast",), "dish_role": "protein_light", "main_ingredients": ("鸡蛋",)},
+        "pg:c1": {**spinach_prof, "meal_slots": ("breakfast",), "dish_role": "cold_side", "main_ingredients": ("海带紫菜",)},
+    }
+    double_staple_issues = meal_skeleton_issues(
+        "breakfast", [{"file_id": "pg:s1", "name": "小米粥"}, {"file_id": "pg:s2", "name": "玉米饼"}], bf_profiles, rules
+    )
+    assert any("主食超过 1 样" in msg for msg in double_staple_issues)
+    assert not meal_skeleton_issues(
+        "breakfast", [{"file_id": "pg:s1", "name": "小米粥"}, {"file_id": "pg:p1", "name": "蒸蛋"}], bf_profiles, rules
+    )
+    assert not meal_skeleton_issues(
+        "breakfast", [{"file_id": "pg:s1", "name": "小米粥"}, {"file_id": "pg:c1", "name": "凉拌海带丝"}], bf_profiles, rules
+    )
+    positions = {"pg:s1": 0, "pg:p1": 1, "pg:c1": 1}
+    assert score_meal_combination(
+        "breakfast", ({"file_id": "pg:s1"}, {"file_id": "pg:p1"}), positions, bf_profiles
+    ) > score_meal_combination(
+        "breakfast", ({"file_id": "pg:s1"}, {"file_id": "pg:c1"}), positions, bf_profiles
+    )
+
+
+def test_exclusive_bucket_caps_and_7day_diversity_with_real_v2_catalog():
+    from collections import Counter
+
+    from yuxi.services.exclusive_reference_plan import REFERENCE_POLICY
+
+    assert REFERENCE_POLICY["hash"] == "exclusive-week-v4"
+
+    all_profiles = bundled_recipe_profiles()
+    # 使用全量 1,020 道真实 v2 画像构造完整文档池，验证候选分桶与 7 天终验多样性护栏
+    docs = [
+        _make_catalog_doc(rid, f"菜谱_{rid}", ["主料 100克", "配菜 50克"], ["快炒5分钟"])
+        for rid in all_profiles
+    ]
+    profiles = {CATALOG_PREFIX + rid: prof for rid, prof in all_profiles.items()}
+    selection = {
+        "family_id": "fam_div",
+        "plan_date": "2026-12-13",
+        "participant_ids": ["m1"],
+        "meal_types": ["breakfast", "lunch", "dinner"],
+    }
+    members = [{"id": "m1", "age_band": "18–64岁", "conditions": [], "goals": ["饮食均衡"], "dietary": {"cuisines": ["家常菜"], "tastePreferences": ["清淡"]}}]
+    plan_context = {
+        "current": {"members": members, "food_restrictions": [], "memory_restrictions": []},
+        "documents": docs,
+        "profiles": profiles,
+        "translations_by_key": {},
+    }
+    variety = variety_context([], selection, members)
+    pool = build_safe_recipe_pool(plan_context, {"items": []}, variety=variety)
+    bucket_lists, _ = select_bucketed_candidates(pool, "economy", (1000, 2000), 1, 6, "div_seed")
+
+    # 早餐桶按角色分层均衡（有轻主食、轻蛋白与少量配粥小菜），且虾/菠菜不垄断候选桶
+    bf_roles = Counter(item["profile"]["dish_role"] for item in bucket_lists["breakfast"])
+    assert bf_roles["staple_light"] >= 8
+    assert bf_roles["protein_light"] >= 8
+    assert bf_roles["cold_side"] + bf_roles["soup"] + bf_roles["vegetable"] <= 5
+    veg_mains = Counter(
+        item["profile"]["main_ingredients"][0]
+        for item in bucket_lists["vegetable"]
+        if item["profile"]["main_ingredients"]
+    )
+    pro_mains = Counter(
+        item["profile"]["main_ingredients"][0]
+        for item in bucket_lists["protein"]
+        if item["profile"]["main_ingredients"]
+    )
+    assert max(veg_mains.values()) <= 2
+    assert pro_mains["虾"] <= 2
+    assert max(pro_mains.values()) <= 3
+
+    # 模拟对抗性 LLM 草案：每天早餐企图塞双主食、每天午晚餐企图重复塞菠菜
+    spinach_fids = [
+        item["file_id"]
+        for item in pool
+        if item["profile"]["dish_role"] == "vegetable"
+        and item["profile"]["main_ingredients"]
+        and item["profile"]["main_ingredients"][0] == "菠菜"
+    ]
+    bf_staples = [item["file_id"] for item in bucket_lists["breakfast"] if item["profile"]["dish_role"] == "staple_light"]
+    adversarial_draft = {
+        "days": [
+            {
+                "day_no": d,
+                "meals": [
+                    {
+                        "meal_type": "breakfast",
+                        "dishes": [
+                            {"file_id": bf_staples[(d * 2) % len(bf_staples)], "alternative_for": [], "replaces_file_id": None},
+                            {"file_id": bf_staples[(d * 2 + 1) % len(bf_staples)], "alternative_for": [], "replaces_file_id": None},
+                        ],
+                    },
+                    {
+                        "meal_type": "lunch",
+                        "dishes": [
+                            {"file_id": spinach_fids[d % len(spinach_fids)], "alternative_for": [], "replaces_file_id": None},
+                        ],
+                    },
+                    {
+                        "meal_type": "dinner",
+                        "dishes": [
+                            {"file_id": spinach_fids[(d + 1) % len(spinach_fids)], "alternative_for": [], "replaces_file_id": None},
+                        ],
+                    },
+                ],
+            }
+            for d in range(1, 8)
+        ]
+    }
+    days = _repair_and_finalize_week(
+        adversarial_draft,
+        {},
+        bucket_lists,
+        pool,
+        selection,
+        date(2026, 12, 13),
+        7,
+        [],
+        "div_seed",
+        "economy",
+        member_rules=variety["member_rules"],
+    )
+    assert len(days) == 7
+    week_veg_counts = Counter()
+    week_pro_counts = Counter()
+    for _, _, day_meals in days:
+        day_veg_seen = set()
+        for meal in day_meals:
+            roles = [profiles[d["file_id"]]["dish_role"] for d in meal["dishes"]]
+            if meal["meal_type"] == "breakfast":
+                assert roles.count("staple_light") == 1
+                assert len(roles) == 2
+            for d in meal["dishes"]:
+                prof = profiles[d["file_id"]]
+                mains = prof["main_ingredients"]
+                if not mains:
+                    continue
+                primary = mains[0]
+                if prof["dish_role"] in {"vegetable", "cold_side"}:
+                    assert primary not in day_veg_seen, f"Same-day duplicate veg {primary}"
+                    day_veg_seen.add(primary)
+                    week_veg_counts[primary] += 1
+                elif prof["dish_role"] in {"protein_main", "protein_light"}:
+                    week_pro_counts[primary] += 1
+    assert max(week_veg_counts.values()) <= 2
+    assert week_pro_counts["虾"] <= 3
+    for pro, cnt in week_pro_counts.items():
+        assert cnt <= (5 if pro == "鸡蛋" else 4), f"Protein {pro} appeared {cnt} times"
+
+
+def test_reference_menu_options_prefers_no_cross_meal_duplicate_vegetable():
+    docs = [
+        _make_catalog_doc("p-fish", "清蒸鲈鱼", ["鲈鱼 300克"], ["蒸10分钟"]),
+        _make_catalog_doc("p-tofu", "家常豆腐", ["豆腐 250克"], ["烧8分钟"]),
+        _make_catalog_doc("v-spinach1", "清炒菠菜", ["菠菜 250克"], ["炒3分钟"]),
+        _make_catalog_doc("v-spinach2", "蒜蓉菠菜", ["菠菜 250克", "蒜 5克"], ["炒3分钟"]),
+        _make_catalog_doc("v-broc", "清炒西兰花", ["西兰花 250克"], ["炒4分钟"]),
+    ]
+    base_prof = {
+        "is_meal_dish": True, "is_herbal_therapy": False, "meal_slots": ("lunch", "dinner"),
+        "heaviness": "light", "prep_time_band": "quick", "cuisine_tags": ("家常菜",),
+        "flavor_tags": ("清淡",), "cooking_methods": ("炒",), "is_high_sugar": False,
+        "is_high_sodium": False, "is_high_purine": False, "is_spicy": False,
+    }
+    profiles = {
+        "pg:p-fish": {**base_prof, "dish_role": "protein_light", "main_ingredients": ("鱼",)},
+        "pg:p-tofu": {**base_prof, "dish_role": "protein_light", "main_ingredients": ("豆腐豆制品",)},
+        "pg:v-spinach1": {**base_prof, "dish_role": "vegetable", "main_ingredients": ("菠菜",)},
+        "pg:v-spinach2": {**base_prof, "dish_role": "vegetable", "main_ingredients": ("菠菜",)},
+        "pg:v-broc": {**base_prof, "dish_role": "vegetable", "main_ingredients": ("西兰花",)},
+    }
+    selection = {
+        "family_id": "fam_veg",
+        "plan_date": "2026-12-13",
+        "participant_ids": ["m1"],
+        "meal_types": ["lunch", "dinner"],
+    }
+    members = [{"id": "m1", "dietary": {"cuisines": ["家常菜"], "tastePreferences": ["清淡"]}}]
+    variety = variety_context([], selection, members)
+    ranked_lunch = [
+        {"file_id": d["source"]["file_id"], "chunk_id": d["source"]["chunk_id"], "name": d["parsed"].name, "food_groups": d["food_groups"], "seasoning_only": False}
+        for d in docs
+    ]
+    opts = reference_menu_options(
+        [ranked_lunch],
+        selection,
+        [],
+        (),
+        "u1",
+        ranked_by_meal={"lunch": [ranked_lunch], "dinner": [ranked_lunch]},
+        profiles=profiles,
+        member_rules=variety["member_rules"],
+    )
+    assert opts["menus"]
+    first_menu = opts["menus"][0]
+    veg_mains = [
+        profiles[dish["file_id"]]["main_ingredients"][0]
+        for meal in first_menu
+        for dish in meal["dishes"]
+        if profiles[dish["file_id"]]["dish_role"] == "vegetable"
+    ]
+    assert len(veg_mains) == len(set(veg_mains)), f"Expected distinct veg across meals, got {veg_mains}"

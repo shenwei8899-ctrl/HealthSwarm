@@ -185,8 +185,26 @@ _EXPLICIT_NON_MEAL_CATEGORY: dict[str, str] = {
     "lxj-snack-16": "snack",
     "lxj-snack-17": "snack",
     "lxj-snack-18": "snack",
+    "lxj-snack-5": "snack",        # 凤凰蛋（活珠子）
+    "xj-38": "dessert_sweet",      # 酸奶粽子
     "kb-file_ca87ab07a52e48d1b5864fe708c4cfa3": "seasoning",  # 炸干辣椒
 }
+
+# 明确不进入早餐的菜谱（仍保留在午晚餐）
+_NO_BREAKFAST_IDS = frozenset({
+    "dian-35",  # 香煎乳饼
+    "dian-38",  # 烤乳扇
+    "kb-file_c24326fa68d84096a2c7da036d78a8f8",  # 香蕉紫茄佐菠萝酱沙拉
+    "lxj-home-117",  # 蜜汁南瓜
+})
+
+# 早餐允许的清淡蒸菜/配粥小菜白名单（避免蒜蓉/清炒/蚝油等午晚餐热炒青菜混入早餐）
+_BREAKFAST_VEG_WHITELIST = frozenset({
+    "steamed-pumpkin",  # 蒸南瓜
+    "lxj-home-93",      # 香脆木耳
+    "lxj-home-94",      # 西芹花生米
+    "lxj-home-95",      # 菠菜蛋皮丝
+})
 
 _NON_MEAL_NAME_RE = re.compile(
     r"(?:月饼|老婆饼|蛋黄酥|叉烧酥|桃酥|雪花酥|枣糕|绿豆糕|桂花糕|梅花糕|定胜糕|马蹄糕|钵仔糕|白糖糕|"
@@ -237,39 +255,44 @@ _STAPLE_LIGHT_RE = re.compile(
     r"粥|稀饭|燕麦|麦片|吐司|三明治|面包(?!屑)|馒头|花卷|包子|菜包|肉包|菜肉包|鲜肉包|鸡包|小笼包|生煎|汤包|灌汤包|"
     r"蒸饺|水饺|煎饺|饺子|锅贴|米饺|馄饨|云吞|抄手|扁食|扁肉|肉燕|烧麦|烧卖|肠粉|虾饺|萝卜糕|发糕|窝窝头|"
     r"粘豆包|贴饼子|油塔子|揪片子|曲曲|烤包子|糊塌子|鸡蛋灌饼|灌饼|韭菜盒子|饭包|烧饵块|稀豆粉|"
-    r"^(?:烤|蒸|煮)?(?:红薯|紫薯|甜玉米|玉米)$|玉米饼|鸡蛋饼|蛋饼|葱油饼|煎饼|手抓饼|"
+    r"^(?:烤|蒸|煮)?(?:红薯|紫薯|甜玉米|玉米)$|玉米饼|鸡蛋饼|蛋饼|葱油饼|煎饼|手抓饼|光饼|烧饼|南瓜饼|石子馍|"
     r"薄饼|卷饼|发面饼|烙饼|馅饼|饭团|粢饭|阳春面|清汤面|青菜面|鸡蛋面|素面|西红柿鸡蛋面|番茄鸡蛋面|汤面|热干面|"
     r"线面|面线糊|鼎边糊|虾籽面|米线|米粉|河粉|三鲜豆皮|肉夹馍|烤馕"
 )
 _STAPLE_MAIN_RE = re.compile(
-    r"炒饭|焖饭|盖饭|盖浇饭|煲仔饭|卤肉饭|烩饭|石锅拌饭|拌饭|红藜饭|手抓饭|抓饭|滑蛋.*饭|"
-    r"炒面|拌面|焖面|炸酱面|担担面|油泼面|打卤面|刀削面|牛肉面|排骨面|大排面|臊子面|酸辣粉|炒粉|炒河粉|炒年糕|炒饼|意面|意大利面|披萨|汉堡|大救驾"
+    r"炒饭|焖饭|盖饭|盖浇饭|煲仔饭|卤肉饭|烩饭|石锅拌饭|拌饭|红藜饭|手抓饭|抓饭|滑蛋.*饭|^(?:木耳山药炒时蔬配)?杂粮饭$|"
+    r"炒面|拌面|凉面|焖面|炸酱面|担担面|油泼面|打卤面|刀削面|牛肉面|排骨面|大排面|臊子面|酸辣粉|炒粉|炒河粉|炒年糕|炒饼|意面|意大利面|披萨|汉堡|大救驾"
 )
 _MEAT_NAME_RE = re.compile(
     r"鸡|鸭|鹅|牛|羊|猪|排骨|肋排|猪蹄|猪脚|肘子|五花肉|里脊|肉丝|肉片|肉末|肉丁|肉丸|狮子头|肉饼|"
     r"培根|火腿|红肠|腊肉|香肠|腊肠|午餐肉|猪肝|猪肚|肥肠|腰花|鸡翅|鸡腿|鸡胸|鸭血|叉烧|扣肉|红烧肉|回锅肉|"
-    r"小炒肉|松坂肉|爌肉|烤鸭|蛋饺|鱼|鲫鱼|鲈鱼|鳕鱼|三文鱼|带鱼|黄鱼|草鱼|黑鱼|鲤鱼|鲷鱼|鳝|虾|蟹|贝|蛤蜊|花甲|生蚝|扇贝|鱿鱼|墨鱼|章鱼|海参|鲍鱼|牛肉|羊肉|猪肉"
+    r"小炒肉|松坂肉|爌肉|烤鸭|蛋饺|鱼|鲫鱼|鲈鱼|鳕鱼|三文鱼|带鱼|黄鱼|草鱼|黑鱼|鲤鱼|鲷鱼|鳝|虾|蟹|贝|蛤蜊|花甲|生蚝|扇贝|香螺|田螺|海螺|螺片|螺肉|鱿鱼|墨鱼|章鱼|海参|鲍鱼|牛肉|羊肉|猪肉"
 )
 _MEAT_SCRUB_RE = re.compile(
     r"蚝油|鱼露|鱼香|鸡精|鸡粉|鸡汁|鸡腿菇|海鲜菇|蟹味菇|素鸡|猪油|高汤|浓汤宝|肉桂|牛油果|牛奶|奶油|黄油|"
     r"桂圆肉|龙眼肉|果肉|鸡蛋|鸭蛋|鹅蛋|鹌鹑蛋|咸鸭蛋|皮蛋|蛋黄|蛋白|蛋液|素肉"
 )
-_EGG_NAME_RE = re.compile(r"鸡蛋|蒸蛋|蛋羹|炒蛋|煎蛋|煮蛋|水煮蛋|水波蛋|荷包蛋|茶叶蛋|卤蛋|厚蛋烧|玉子烧|滑蛋|烘蛋|蛋卷|摊蛋")
+# 主食材识别用清洗表：保留鸡蛋/鸭蛋/皮蛋以便归入“鸡蛋”主食材，仅剔除调味料与伪肉词
+_MAIN_ING_SCRUB_RE = re.compile(
+    r"蚝油|鱼露|鱼香|鸡精|鸡粉|鸡汁|鸡腿菇|海鲜菇|蟹味菇|素鸡|猪油|高汤|浓汤宝|肉桂|牛油果|牛奶|奶油|黄油|"
+    r"桂圆肉|龙眼肉|果肉|素肉"
+)
+_EGG_NAME_RE = re.compile(r"鸡蛋|蒸蛋|蒸水蛋|蛋羹|炒蛋|煎蛋|煮蛋|水煮蛋|水波蛋|荷包蛋|茶叶蛋|卤蛋|厚蛋烧|玉子烧|滑蛋|烘蛋|蛋卷|摊蛋")
 _TOFU_NAME_RE = re.compile(r"豆腐|豆干|香干|豆皮|千张|腐竹|百叶|素鸡|豆花|豆腐脑|豆浆|毛豆")
 
 # 主食材归一化词典（用于同餐防撞车）
 _MAIN_INGREDIENT_RULES: list[tuple[str, re.Pattern[str]]] = [
-    ("鸡肉", re.compile(r"鸡胸|鸡腿|鸡翅|鸡肉|三黄鸡|乌鸡|老母鸡|童子鸡|土鸡|鸡丁|鸡丝|鸡片|鸡块|小公鸡|走地鸡|仔鸡|鸡半只|半只鸡")),
+    ("鸡肉", re.compile(r"鸡胸|鸡腿|鸡翅|鸡肉|三黄鸡|乌鸡(?!蛋)|老母鸡|童子鸡|土鸡(?!蛋)|鸡丁|鸡丝|鸡片|鸡块|小公鸡|走地鸡|仔鸡|鸡半只|半只鸡")),
     ("鸭肉", re.compile(r"老鸭|鸭腿|鸭胸|鸭肉|烤鸭|鸭半只|鸭块|仔鸭|麻鸭|鸭掌")),
     ("猪肉", re.compile(r"五花肉|猪里脊|里脊肉|猪瘦肉|瘦肉|猪肉|排骨|猪骨|肋排|小排|猪蹄|猪脚|肘子|梅花肉|前腿肉|后腿肉|肉末|肉丝|肉片|肉馅|猪尾|松坂肉|猪大肠|肥肠|猪肚|猪肝|腊肉|培根|火腿|香肠|腊肠|午餐肉")),
     ("牛肉", re.compile(r"牛肉|牛腩|牛柳|牛里脊|肥牛|牛腱|牛排|牛尾|牛百叶|牛肚|牛肉末|牛肉片")),
     ("羊肉", re.compile(r"羊肉|羊排|羊腿|羊蝎子|肥羊|羊腩")),
-    ("鱼", re.compile(r"三文鱼|鳕鱼|鲈鱼|鲫鱼|草鱼|黑鱼|带鱼|黄鱼|鲤鱼|鲷鱼|巴沙鱼|多宝鱼|鲳鱼|秋刀鱼|沙丁鱼|罗非鱼|桂鱼|鳜鱼|鳗鱼|鱼片|鱼块|鱼头|鳝鱼|黄鳝|泥鳅")),
+    ("鱼", re.compile(r"三文鱼|鳕鱼|鲈鱼|鲫鱼|草鱼|黑鱼|带鱼|黄鱼|鲤鱼|鲷鱼|巴沙鱼|龙利鱼|多宝鱼|鲳鱼|秋刀鱼|沙丁鱼|罗非鱼|桂鱼|鳜鱼|鳗鱼|银鱼|鱼片|鱼块|鱼头|鳝鱼|黄鳝|泥鳅")),
     ("虾", re.compile(r"大虾|基围虾|明虾|白虾|对虾|青虾|虾仁|海虾|河虾|皮皮虾|小龙虾|龙虾")),
     ("蟹", re.compile(r"大闸蟹|梭子蟹|青蟹|螃蟹|蟹肉|蟹黄")),
-    ("贝类海鲜", re.compile(r"蛤蜊|花甲|生蚝|牡蛎|扇贝|青口|贻贝|鱿鱼|墨鱼|章鱼|鲍鱼|海参|海蜇")),
-    ("鸡蛋", re.compile(r"鸡蛋|土鸡蛋|鸭蛋|咸鸭蛋|皮蛋|鹌鹑蛋|蛋液")),
-    ("豆腐豆制品", re.compile(r"嫩豆腐|老豆腐|北豆腐|南豆腐|内酯豆腐|日本豆腐|玉子豆腐|豆腐|豆干|香干|千张|百叶|腐竹|豆皮|素鸡|冻豆腐")),
+    ("贝类海鲜", re.compile(r"蛤蜊|花甲|花蛤|蛏子|生蚝|牡蛎|扇贝|青口|贻贝|香螺|田螺|海螺|螺片|螺肉|鱿鱼|墨鱼|章鱼|鲍鱼|海参|海蜇")),
+    ("鸡蛋", re.compile(r"鸡蛋|土鸡蛋|鸭蛋|咸鸭蛋|皮蛋|鹌鹑蛋|蛋液|蒸蛋|蒸水蛋|蛋羹|炒蛋|煎蛋|水煮蛋|荷包蛋|茶叶蛋|卧鸡蛋|滑蛋|烘蛋|蛋皮")),
+    ("豆腐豆制品", re.compile(r"嫩豆腐|老豆腐|北豆腐|南豆腐|内酯豆腐|日本豆腐|玉子豆腐|豆腐|豆干|香干|方干|千张|百叶|腐竹|豆皮|素鸡|冻豆腐|豆浆")),
     ("土豆", re.compile(r"土豆|马铃薯|洋芋")),
     ("番茄", re.compile(r"番茄|西红柿|圣女果")),
     ("茄子", re.compile(r"茄子|紫茄|长茄|圆茄")),
@@ -278,7 +301,7 @@ _MAIN_INGREDIENT_RULES: list[tuple[str, re.Pattern[str]]] = [
     ("西兰花", re.compile(r"西兰花")),
     ("花菜", re.compile(r"花菜|菜花|有机花菜")),
     ("包菜", re.compile(r"包菜|圆白菜|卷心菜|手撕包菜|甘蓝")),
-    ("青菜油菜", re.compile(r"上海青|小青菜|青菜|油菜|菜心|芥兰|芥蓝|生菜|油麦菜|空心菜|茼蒿|苋菜|木耳菜|豌豆尖|西洋菜")),
+    ("青菜油菜", re.compile(r"上海青|小青菜|青菜|油菜|菜心|春菜|芥兰|芥蓝|生菜|油麦菜|空心菜|茼蒿|苋菜|木耳菜|豌豆尖|西洋菜")),
     ("黄瓜", re.compile(r"黄瓜|青瓜|水果黄瓜")),
     ("西葫芦", re.compile(r"西葫芦|角瓜")),
     ("冬瓜", re.compile(r"冬瓜")),
@@ -407,13 +430,13 @@ def _infer_prep_time_band(steps: list[str], methods: list[str], name: str, dish_
 
 def _infer_main_ingredients(name: str, ingredients: list[str]) -> list[str]:
     found: list[str] = []
-    scrubbed_name = _MEAT_SCRUB_RE.sub(" ", name)
+    scrubbed_name = _MAIN_ING_SCRUB_RE.sub(" ", name)
     for canonical, pat in _MAIN_INGREDIENT_RULES:
         if pat.search(scrubbed_name):
             found.append(canonical)
     # 再从前 4 条非调料原料补充
     for line in ingredients[:5]:
-        cleaned = _MEAT_SCRUB_RE.sub(" ", line)
+        cleaned = _MAIN_ING_SCRUB_RE.sub(" ", line)
         for canonical, pat in _MAIN_INGREDIENT_RULES:
             if canonical not in found and pat.search(cleaned):
                 found.append(canonical)
@@ -452,11 +475,11 @@ def _infer_dish_role(name: str, ingredients: list[str], methods: list[str], is_m
         return "staple_main"
     if _STAPLE_LIGHT_RE.search(name):
         return "staple_light"
-    if _SALAD_NAME_RE.search(name) and not has_meat_name:
+    if (_SALAD_NAME_RE.search(name) or "凉拌" in methods) and not has_meat_name:
         return "cold_side"
     if _EGG_NAME_RE.search(name):
         # 虾仁/三文鱼/蛤蜊配蒸蛋或滑蛋属轻蛋白，其余配红肉才归 protein_main
-        if re.search(r"虾仁|鲜虾|三文鱼|蛤蜊|秋葵|丝瓜|番茄|西红柿|韭菜|蒜黄|葱花|青椒|菠菜|鸡蛋羹|蒸蛋|水煮蛋|茶叶蛋|荷包蛋|卧鸡蛋", name):
+        if re.search(r"虾仁|鲜虾|三文鱼|蛤蜊|秋葵|丝瓜|番茄|西红柿|韭菜|蒜黄|葱花|青椒|菠菜|鸡蛋羹|蒸蛋|蒸水蛋|水煮蛋|茶叶蛋|荷包蛋|卧鸡蛋", name):
             return "protein_light"
         return "protein_main" if has_meat_name else "protein_light"
     if has_meat_name:
@@ -502,7 +525,7 @@ def _infer_heaviness(
         and not _HEAVY_ING_RE.search(ing_joined)
     ):
         return "light"
-    if dish_role == "vegetable" and not (mset & {"炸", "干锅"}) and not is_spicy:
+    if dish_role == "vegetable" and not (mset & {"炸", "干锅"}) and not is_spicy and not _HEAVY_ING_RE.search(f"{name} {ing_joined}"):
         return "light"
     return "medium"
 
@@ -546,13 +569,15 @@ def _infer_meal_slots(
 ) -> list[str]:
     if not is_meal_dish:
         return []
+    rid = rec["id"]
     name = rec["name"]
     raw_slots = list(rec.get("meal_types") or [])
     slots: set[str] = set()
 
-    # 早餐判定：清淡/适中、非耗时、非大荤、非重辣
+    # 早餐判定：清淡/适中、非耗时、非大荤、非重辣、非排除项
     breakfast_ok = (
-        heaviness != "heavy"
+        rid not in _NO_BREAKFAST_IDS
+        and heaviness != "heavy"
         and prep_time_band != "slow"
         and dish_role != "protein_main"
         and not is_spicy
@@ -563,14 +588,14 @@ def _infer_meal_slots(
         and re.search(
             r"粥|燕麦|三明治|吐司|馒头|花卷|包子|菜肉包|鲜肉包|鸡包|小笼包|生煎|汤包|灌汤包|蒸饺|水饺|饺子|锅贴|"
             r"馄饨|云吞|抄手|扁食|扁肉|肉燕|烧麦|烧卖|肠粉|虾饺|萝卜糕|发糕|窝窝头|粘豆包|贴饼子|油塔子|"
-            r"^(?:烤|蒸|煮)?(?:红薯|紫薯|甜玉米|玉米)$|鸡蛋饼|葱油饼|煎饼|手抓饼|鸡蛋灌饼|韭菜盒子|发面饼|饭团|阳春面|清汤面|鸡蛋面|热干面|"
-            r"线面|面线糊|虾籽面|蒸蛋|鸡蛋羹|水煮蛋|茶叶蛋|荷包蛋|卧鸡蛋|葱花炒蛋|番茄炒蛋|西红柿炒蛋|滑蛋|蛋卷|烘蛋|豆浆|豆腐脑|三鲜豆皮|"
+            r"^(?:烤|蒸|煮)?(?:红薯|紫薯|甜玉米|玉米)$|鸡蛋饼|葱油饼|煎饼|手抓饼|鸡蛋灌饼|韭菜盒子|发面饼|光饼|烧饼|南瓜饼|石子馍|饭团|阳春面|清汤面|鸡蛋面|热干面|"
+            r"线面|面线糊|虾籽面|蒸蛋|蒸水蛋|鸡蛋羹|水煮蛋|茶叶蛋|荷包蛋|卧鸡蛋|葱花炒蛋|番茄炒蛋|西红柿炒蛋|滑蛋|蛋卷|烘蛋|豆浆|豆腐脑|三鲜豆皮|"
             r"疙瘩汤|西红柿鸡蛋汤|虾皮紫菜汤",
             name,
         )
     )
     is_breakfast_light_side = (
-        dish_role in {"cold_side", "vegetable"}
+        (dish_role == "cold_side" or rid in _BREAKFAST_VEG_WHITELIST)
         and heaviness == "light"
         and prep_time_band == "quick"
         and not is_spicy
@@ -578,7 +603,7 @@ def _infer_meal_slots(
     )
 
     if breakfast_ok and (
-        ("breakfast" in raw_slots and (dish_role in {"staple_light", "protein_light", "cold_side", "vegetable"} or is_classic_breakfast))
+        ("breakfast" in raw_slots and (dish_role in {"staple_light", "protein_light", "cold_side"} or rid in _BREAKFAST_VEG_WHITELIST or is_classic_breakfast))
         or is_classic_breakfast
         or is_breakfast_light_side
     ):
@@ -673,7 +698,7 @@ def build_profile_for_recipe(rec: dict) -> dict:
         "is_high_sodium": flags["is_high_sodium"],
         "is_high_purine": flags["is_high_purine"],
         "is_spicy": flags["is_spicy"],
-        "profile_version": 1,
+        "profile_version": 2,
     }
 
 
@@ -717,7 +742,7 @@ def render_migration_sql(profiles: list[dict]) -> str:
         "    is_high_sodium     BOOLEAN NOT NULL DEFAULT FALSE,",
         "    is_high_purine     BOOLEAN NOT NULL DEFAULT FALSE,",
         "    is_spicy           BOOLEAN NOT NULL DEFAULT FALSE,",
-        "    profile_version    INTEGER NOT NULL DEFAULT 1,",
+        "    profile_version    INTEGER NOT NULL DEFAULT 2,",
         "    updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()",
         ");",
         "CREATE INDEX IF NOT EXISTS idx_recipe_profiles_meal_slots ON recipe_catalog.recipe_profiles USING GIN (meal_slots);",
