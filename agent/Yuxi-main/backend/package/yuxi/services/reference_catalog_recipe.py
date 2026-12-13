@@ -2,7 +2,10 @@
 
 import asyncio
 import hashlib
+import json
 import os
+from functools import lru_cache
+from pathlib import Path
 
 from yuxi.repositories.reference_recipe_catalog_repository import catalog_recipe_row, catalog_recipe_rows
 from yuxi.services.health_nutrition_service import input_fingerprint
@@ -65,7 +68,15 @@ async def freeze_catalog_cover(session, document):
         or hashlib.sha256(raw).hexdigest() != cover["sha256"]
     ):
         raise HealthVisionError("reference_catalog_image_invalid", "菜谱参考图与数据库记录不一致", 410)
-    key = f"reference-recipes/catalog/{cover['sha256']}.{CATALOG_IMAGE_SUFFIX[mime]}"
+    digest = cover["sha256"]
+    revision = reviewed_catalog_covers().get(document["recipe_id"])
+    if revision and revision["source_sha256"] == digest:
+        digest = revision["sha256"]
+        raw = (Path(__file__).parent / "data/catalog-food-covers" / (digest + ".jpg")).read_bytes()
+        mime = "image/jpeg"
+        if catalog_image_mime(raw) != mime or hashlib.sha256(raw).hexdigest() != digest:
+            raise HealthVisionError("reference_catalog_image_invalid", "审核成品封面校验失败", 410)
+    key = f"reference-recipes/catalog/{digest}.{CATALOG_IMAGE_SUFFIX[mime]}"
     await get_minio_client().aupload_file("public", key, raw, mime)
     return {
         "image_url": "/minio/public/" + key,
@@ -74,6 +85,29 @@ async def freeze_catalog_cover(session, document):
             "label": cover["label"],
         },
     }
+
+
+def catalog_cover_display(dish):
+    """仅替换确切菜谱身份及旧图片摘要匹配的展示地址，保留来源版本。"""
+    recipe_id = dish.get("recipe_id")
+    file_id = dish.get("file_id") or (dish.get("source") or {}).get("file_id")
+    if not recipe_id and isinstance(file_id, str) and file_id.startswith(CATALOG_PREFIX):
+        recipe_id = file_id.removeprefix(CATALOG_PREFIX)
+    if not recipe_id or (file_id and file_id != CATALOG_PREFIX + recipe_id):
+        return dish
+    revision = reviewed_catalog_covers().get(recipe_id)
+    if not revision:
+        return dish
+    original = f"/minio/public/reference-recipes/catalog/{revision['source_sha256']}.jpg"
+    if dish.get("image_url") != original:
+        return dish
+    return {**dish, "image_url": f"/minio/public/reference-recipes/catalog/{revision['sha256']}.jpg"}
+
+
+@lru_cache(maxsize=1)
+def reviewed_catalog_covers():
+    """读取随发布审核的成品封面及原图摘要绑定，不改变菜谱事实身份。"""
+    return json.loads((Path(__file__).parent / "data/catalog_food_covers.json").read_text(encoding="utf-8"))
 
 
 def catalog_image_mime(raw):

@@ -10,15 +10,19 @@ from sqlalchemy import select
 from yuxi.repositories.exclusive_plan_repository import ExclusivePlanRepository
 from yuxi.services.daily_commerce_service import commerce_request, current_catalog
 from yuxi.services.daily_arrangement_projection import ingredient_requirements
+from yuxi.services.exclusive_llm_planner import plan_exclusive_tier_week
 from yuxi.services.exclusive_plan_generation import (
     TIERS,
     content_hash,
     generate_exclusive_day,
 )
 from yuxi.services.exclusive_reference_plan import (
-    generate_reference_day,
+    TIER_REFERENCE_CENTS,
+    TIER_TARGETS,
     optional_exclusive_catalog,
     prepare_reference_day,
+    recipe_cost_evidence,
+    reference_procurement,
     validate_reference_days,
 )
 from yuxi.services.exclusive_plan_service import (
@@ -39,7 +43,7 @@ from yuxi.utils.datetime_utils import utc_now_naive
 
 
 async def run_exclusive_plan(context):
-    """恢复已有天序和导出回执，不覆盖另一尝试或已购买的商城快照。"""
+    """恢复已有档位检查点和导出回执；生成期间改档自动刷新重发起（上限 2 次）。"""
     uid, fid, gid = (context.payload[key] for key in ("uid", "family_id", "group_id"))
     async with pg_manager.get_async_session_context() as session:
         row = await owned_group(session, context)
@@ -47,8 +51,21 @@ async def run_exclusive_plan(context):
         policy = row.policy
         preview = policy == PREVIEW_POLICY
         catalog = row.progress.get("catalog_snapshot") if preview else None
-        retired = policy.get("version") == "exclusive-reference-v2"
-        if not retired:
+        retired = policy.get("version") == "exclusive-reference-v2" or (
+            policy.get("version") == PREVIEW_POLICY["version"] and policy != PREVIEW_POLICY
+        )
+    if retired:
+
+        async def retire(session, _record):
+            """旧参考任务不再补生成，保留快照供追溯。"""
+            row = await owned_group(session, context, lock=True)
+            row.status, row.updated_at = "stale", utc_now_naive()
+
+        await context.run_owned_transaction(retire)
+        return {"group_id": gid, "status": "stale"}
+    try:
+        async with pg_manager.get_async_session_context() as session:
+            row = await owned_group(session, context)
             initial = await exclusive_context(
                 session,
                 uid,
@@ -57,18 +74,9 @@ async def run_exclusive_plan(context):
                 day=date.fromisoformat(row.selection["plan_date"]),
                 start_date=row.selection["plan_date"],
                 allow_interpretation=True,
+                load_documents=not preview,
             )
             assert_basis(row, initial)
-    if retired:
-
-        async def retire(session, _record):
-            """旧参考任务不再补生成21天，保留快照供追溯。"""
-            row = await owned_group(session, context, lock=True)
-            row.status, row.updated_at = "stale", utc_now_naive()
-
-        await context.run_owned_transaction(retire)
-        return {"group_id": gid, "status": "stale"}
-    try:
         if not preview:
             await prepare_daily_profile_coding(
                 uid, initial["sources"], initial["selection"].model_dump(mode="json"), context
@@ -96,6 +104,7 @@ async def run_exclusive_plan(context):
                     policy,
                     day=date.fromisoformat(row.selection["plan_date"]),
                     start_date=row.selection["plan_date"],
+                    load_documents=False,
                 )
                 assert_basis(row, fresh)
                 tiers = row.progress["tiers"]
@@ -124,10 +133,52 @@ async def run_exclusive_plan(context):
             await publish_legacy_plans(context, uid, fid, gid, policy)
         return {"group_id": gid, "status": "ready"}
     except HealthVisionError as error:
+        if preview and error.code in {"exclusive_sources_changed", "source_invalidated"}:
+            requeued = []
+
+            async def restart_on_basis_change(session, _record):
+                """生成期间用户修改档案或限制时，自动刷新上下文并重排队（最多 2 次）。"""
+                current_row = await owned_group(session, context, lock=True)
+                restarts = int(current_row.progress.get("basis_recovery_count", 0))
+                if restarts >= 2:
+                    return
+                anchor = date.fromisoformat(current_row.selection["plan_date"])
+                fresh = await exclusive_context(
+                    session,
+                    uid,
+                    fid,
+                    policy,
+                    day=anchor,
+                    start_date=str(anchor),
+                    allow_interpretation=True,
+                    load_documents=False,
+                )
+                current_row.attempt += 1
+                current_row.basis_hash = fresh["basis_hash"]
+                current_row.selection = fresh["selection"].model_dump(mode="json")
+                current_row.sources = fresh["sources"]
+                current_row.status = "generating"
+                current_row.progress = {
+                    "tiers": {},
+                    "composition": "reference",
+                    "basis_recovery_count": restarts + 1,
+                }
+                current_row.updated_at = utc_now_naive()
+                next_task = await queue_exclusive_in_session(session, current_row)
+                requeued.append((next_task, current_row.attempt))
+
+            await context.run_owned_transaction(restart_on_basis_change)
+            if requeued:
+                from yuxi.services.task_service import tasker
+
+                next_task, next_attempt = requeued[0]
+                await tasker.publish(next_task)
+                return {"group_id": gid, "status": "requeued", "attempt": next_attempt}
+
         public_error = {"code": error.code, "message": error.message, "retryable": error.status >= 500}
 
         async def save_error(session, _record):
-            """只保存业务错误投影，完整已生成天序仍用于恢复。"""
+            """只保存业务错误投影，完整已生成档位仍用于恢复。"""
             row = await owned_group(session, context, lock=True)
             row.status = "failed"
             row.progress = {**row.progress, "error": public_error}
@@ -138,12 +189,90 @@ async def run_exclusive_plan(context):
 
 
 async def generate_exclusive_tiers(context, uid, fid, seed, policy, catalog):
-    """逐日保存三档菜单，恢复时沿用原定备选顺序。"""
+    """参考计划按档位独立调用模型与写入检查点；旧正式计划保留逐日恢复。"""
     cost_cache = {}
-    # 索引仅属于本次执行及其固定商品快照；恢复执行从原快照重建。
     product_index = (
         await asyncio.to_thread(ReferenceProductIndex, catalog["items"]) if policy == PREVIEW_POLICY else None
     )
+    if policy == PREVIEW_POLICY:
+        day_count = policy.get("day_count", 7)
+        loaded_inputs = None
+        for tier_index, tier in enumerate(TIERS):
+            await context.raise_if_cancelled()
+            async with pg_manager.get_async_session_context() as session:
+                row = await owned_group(session, context)
+                previous = deepcopy(row.progress.get("tiers", {}).get(tier, []))
+                start_str = row.selection["plan_date"]
+                start_day = date.fromisoformat(start_str)
+                day_seed = f"{seed}:{row.progress.get('generation', 0)}"
+                if row.progress.get("price_retry"):
+                    day_seed += ":retry"
+                if len(previous) == day_count:
+                    check_ctx = await exclusive_context(
+                        session, uid, fid, policy, day=start_day, start_date=start_str, load_documents=False
+                    )
+                    assert_basis(row, check_ctx)
+                    await validate_saved_days(session, check_ctx, previous)
+                    continue
+                if loaded_inputs is None:
+                    loaded_inputs = await exclusive_context(
+                        session, uid, fid, policy, day=start_day, start_date=start_str
+                    )
+                else:
+                    check_ctx = await exclusive_context(
+                        session, uid, fid, policy, day=start_day, start_date=start_str, load_documents=False
+                    )
+                    assert_basis(row, check_ctx)
+                assert_basis(row, loaded_inputs)
+                if previous:
+                    await validate_saved_days(session, loaded_inputs, previous)
+
+            async def authorize_model():
+                async with pg_manager.get_async_session_context() as auth_session:
+                    await owned_group(auth_session, context)
+
+            planned_entries = await plan_exclusive_tier_week(
+                context,
+                loaded_inputs,
+                tier,
+                TIERS[tier],
+                TIER_REFERENCE_CENTS[tier],
+                TIER_TARGETS[tier],
+                day_seed,
+                catalog,
+                day_count=day_count,
+                existing_entries=previous,
+                cost_cache=cost_cache,
+                product_index=product_index,
+                authorize_fn=authorize_model,
+                recipe_cost_fn=recipe_cost_evidence,
+                procurement_fn=reference_procurement,
+            )
+
+            async def save_tier(session, _record):
+                """按档位原子写入 7 天检查点，写入前重验完整原文与来源版本。"""
+                current_row = await owned_group(session, context, lock=True)
+                fresh = await exclusive_context(
+                    session, uid, fid, policy, day=start_day, start_date=start_str, load_documents=False
+                )
+                assert_basis(current_row, fresh)
+                for entry in planned_entries[len(previous) :]:
+                    await prepare_reference_day(session, fresh, entry, catalog, product_index=product_index)
+                await validate_reference_days(session, fresh, planned_entries)
+                tiers = current_row.progress.get("tiers", {})
+                saved = tiers.get(tier, [])
+                if len(saved) != len(previous):
+                    raise HealthVisionError("exclusive_progress_conflict", "计划进度已变化，请恢复原任务", 409)
+                current_row.progress = {**current_row.progress, "tiers": {**tiers, tier: planned_entries}}
+                current_row.updated_at = utc_now_naive()
+
+            await context.run_owned_transaction(save_tier)
+            await context.set_progress(
+                (tier_index + 1) / len(TIERS) * 90,
+                "正在准备三档餐单",
+            )
+        return
+
     for tier in TIERS:
         for _ in range(policy.get("day_count", 21)):
             await context.raise_if_cancelled()
@@ -162,35 +291,23 @@ async def generate_exclusive_tiers(context, uid, fid, seed, policy, catalog):
                 )
                 assert_basis(row, inputs)
                 await validate_saved_days(session, inputs, previous)
-            if policy == PREVIEW_POLICY:
-                generated = await asyncio.to_thread(
-                    generate_reference_day,
-                    inputs,
-                    tier,
-                    previous,
-                    day_seed,
-                    catalog,
-                    cost_cache=cost_cache,
-                    product_index=product_index,
-                )
-            else:
-                stock = catalog if catalog is not None else await current_catalog()
-                generated = await asyncio.to_thread(
-                    generate_exclusive_day,
-                    inputs["selection"],
-                    inputs["current"],
-                    inputs["recipes"],
-                    inputs["foods"],
-                    inputs["refs"],
-                    inputs["mappings"],
-                    stock,
-                    policy,
-                    tier,
-                    previous,
-                    day_seed,
-                    reference_composition=reference_composition,
-                    preference_members=inputs["preference_members"],
-                )
+            stock = catalog if catalog is not None else await current_catalog()
+            generated = await asyncio.to_thread(
+                generate_exclusive_day,
+                inputs["selection"],
+                inputs["current"],
+                inputs["recipes"],
+                inputs["foods"],
+                inputs["refs"],
+                inputs["mappings"],
+                stock,
+                policy,
+                tier,
+                previous,
+                day_seed,
+                reference_composition=reference_composition,
+                preference_members=inputs["preference_members"],
+            )
 
             async def save_day(session, _record):
                 """持有任务和推荐组行锁，写入前重验来源。"""
@@ -199,10 +316,7 @@ async def generate_exclusive_tiers(context, uid, fid, seed, policy, catalog):
                     session, uid, fid, policy, day=day, start_date=row.selection["plan_date"]
                 )
                 assert_basis(current_row, fresh)
-                if policy == PREVIEW_POLICY:
-                    await prepare_reference_day(session, fresh, generated, catalog, product_index=product_index)
-                else:
-                    await validate_saved_days(session, fresh, [generated])
+                await validate_saved_days(session, fresh, [generated])
                 tiers = current_row.progress.get("tiers", {})
                 saved = tiers.get(tier, [])
                 if len(saved) != len(previous):

@@ -10,7 +10,13 @@ from urllib3.exceptions import HTTPError as StorageHTTPError
 
 from yuxi.repositories.exclusive_plan_browse_repository import ExclusivePlanBrowseRepository
 from yuxi.services.exclusive_plan_types import EXCLUSIVE_PLAN_DAYS
-from yuxi.services.exclusive_plan_service import PREVIEW_POLICY, exclusive_context, TIERS
+from yuxi.services.exclusive_plan_service import (
+    PREVIEW_POLICY,
+    TIERS,
+    exclusive_context,
+    member_name_lookup,
+    project_alternative_fields,
+)
 from yuxi.services.exclusive_reference_plan import TIER_TARGETS, summarize_reference_prices, validate_reference_day
 from yuxi.services.health_nutrition_service import input_fingerprint
 from yuxi.services.health_vision_types import HealthVisionError
@@ -27,6 +33,8 @@ async def read_plan_summary(uid, fid, gid=None):
         row = await repo.summary(gid)
         if row is None:
             return {"status": "empty", "group_id": None, "plans": []}
+        if row["policy"].get("version") == PREVIEW_POLICY["version"] and row["policy"] != PREVIEW_POLICY:
+            return {"status": "stale", "group_id": row["id"], "plans": [], "preview_only": True}
         if row["policy"] == PREVIEW_POLICY and row["status"] == "ready":
             context = await exclusive_context(
                 session,
@@ -163,36 +171,42 @@ async def read_plan_day(uid, fid, gid, tier, number, known_version=None, *, for_
             return {"raw_dishes": dishes}
         if known_version == version:
             return {"unchanged": True, "day_no": number, "version": version}
+        names_map = member_name_lookup(context["sources"], context["current"])
+        display_by_id = {id(d): disp for d, disp in zip(dishes, displays)}
         projected = []
-        for dish, display in zip(dishes, displays):
-            visible = display or dish
-            meal_type = next(m["meal_type"] for m in entry["meals"] if dish in m["dishes"])
-            projected.append(
-                {
-                    "id": meal_type + ":" + dish["file_id"],
-                    "meal_type": meal_type,
-                    "recipe_name": visible["name"],
-                    "ingredients": visible["ingredients"],
-                    "steps": visible["steps"],
-                    "source": dish["source"],
-                    "portion_note": dish.get("portion_note"),
-                    "roster_preserved": meal_type in entry.get("roster_preserved_meals", []),
-                    "recipe_snapshot": {k: dish.get(k) for k in ("image_url", "cooking_minutes", "source")},
-                }
-            )
-            if (
-                display is None
-                and id(dish) not in preserved
-                and sources.get(source_key(dish), {}).get("search_excluded")
-            ):
-                projected[-1].update(
-                    recipe_name="菜谱暂不可展示",
-                    ingredients=[],
-                    steps=[],
-                    portion_note=None,
-                    recipe_snapshot={},
-                    translation_status="unavailable",
+        for meal in entry["meals"]:
+            meal_type = meal["meal_type"]
+            visible_by_fid = {str(d["file_id"]): (display_by_id.get(id(d)) or d)["name"] for d in meal["dishes"]}
+            for dish in meal["dishes"]:
+                display = display_by_id.get(id(dish))
+                visible = display or dish
+                projected.append(
+                    {
+                        "id": meal_type + ":" + dish["file_id"],
+                        "meal_type": meal_type,
+                        "recipe_name": visible["name"],
+                        "ingredients": visible["ingredients"],
+                        "steps": visible["steps"],
+                        "source": dish["source"],
+                        "portion_note": dish.get("portion_note"),
+                        "roster_preserved": meal_type in entry.get("roster_preserved_meals", []),
+                        "recipe_snapshot": {k: dish.get(k) for k in ("image_url", "cooking_minutes", "source")},
+                        **project_alternative_fields(dish, visible_by_fid, names_map),
+                    }
                 )
+                if (
+                    display is None
+                    and id(dish) not in preserved
+                    and sources.get(source_key(dish), {}).get("search_excluded")
+                ):
+                    projected[-1].update(
+                        recipe_name="菜谱暂不可展示",
+                        ingredients=[],
+                        steps=[],
+                        portion_note=None,
+                        recipe_snapshot={},
+                        translation_status="unavailable",
+                    )
         return {"unchanged": False, "version": version, "day_no": number, "day": {**entry["day"], "meals": projected}}
 
 

@@ -28,10 +28,10 @@ from yuxi.services.reference_catalog_recipe import (
     read_catalog_document,
 )
 from yuxi.services.reference_food_restrictions import (
-    UNVERIFIED_REFERENCE_SKU_DETAIL,
     coded_recipe_issue,
     coded_sku_issue,
     resolve_reference_food_restrictions,
+    text_restriction_conflict,
 )
 from yuxi.services.reference_recipe_matching import (
     ingredient_food_for_products,
@@ -76,7 +76,7 @@ def reference_binding(binding):
     return isinstance(selection, dict) and selection.get("mode") == "reference"
 
 
-async def reference_context_in_session(session, uid, anchor, selection, *, include_age_bands=False, use_catalog=False):
+async def reference_context_in_session(session, uid, anchor, selection, *, include_age_bands=True, use_catalog=False):
     """核对每位成员的当前资料、字段范围及独立配餐用途同意。"""
     selected = ReferenceSelection.model_validate(selection)
     family, _ = await FamilyService(session, uid).context(str(selected.family_id))
@@ -107,16 +107,33 @@ async def reference_context_in_session(session, uid, anchor, selection, *, inclu
         await health.require_consent(hid, uid, "meal_plan", processing)
         p = member.profile or {}
         sources[mid] = {"health_member_id": hid, "version": member.version, "profile_hash": input_fingerprint(p)}
-        if include_age_bands and "birth_date" in allowed_fields:
-            age_bands[mid] = meal_age_band(p.get("birth_date"), selected.plan_date.isoformat())
+        age_band = (
+            meal_age_band(p.get("birth_date"), selected.plan_date.isoformat())
+            if "birth_date" in allowed_fields
+            else None
+        )
+        if include_age_bands and age_band is not None:
+            age_bands[mid] = age_band
         dietary = p.get("dietary_details") or {}
+        conditions = (
+            [str(c).strip() for c in (dietary.get("conditions") or []) if str(c).strip()]
+            if dietary.get("healthStatus") in {"set", None}
+            else []
+        )
+        other_cond = str(dietary.get("otherCondition") or "").strip()
+        if other_cond and other_cond not in conditions and dietary.get("healthStatus") == "set":
+            conditions.append(other_cond)
+        goals = [str(g).strip() for g in (dietary.get("goals") or []) if str(g).strip()]
         members.append(
             {
                 "id": mid,
                 "name": member.name,
                 "relation": member.relationship,
+                "age_band": age_band,
+                "conditions": conditions,
+                "goals": goals,
                 "dietary": dietary,
-                "stage_goals": dietary.get("goals", []) if p.get("diet_stage_managed") else [],
+                "stage_goals": goals if p.get("diet_stage_managed") else [],
                 "allergens": dietary.get("allergies"),
                 "avoidances": dietary.get("avoidances"),
                 "intolerances": dietary.get("intolerances"),
@@ -140,7 +157,7 @@ async def reference_context_in_session(session, uid, anchor, selection, *, inclu
     }
 
 
-async def bound_reference_context(session, uid, binding, *, include_age_bands=False, history_view=False):
+async def bound_reference_context(session, uid, binding, *, include_age_bands=True, history_view=False):
     """资料变化后使旧线程失效，不能继续沿用旧成员快照。"""
     if not reference_binding(binding):
         raise HealthVisionError("reference_mode_required", "当前线程不是日常参考餐单模式", 409)
@@ -241,7 +258,7 @@ async def get_reference_context(context):
         run, binding = await require_planner_run(session, context)
         policy_version = binding.initial_planner_selection.get("meal_policy_version")
         modern = policy_version in BATCH_REFERENCE_MEAL_POLICY_VERSIONS
-        current = await bound_reference_context(session, context.uid, binding, include_age_bands=modern)
+        current = await bound_reference_context(session, context.uid, binding, include_age_bands=True)
         from yuxi.services.health_memory_context_service import memory_restrictions_for_plan
 
         memory_restrictions = await memory_restrictions_for_plan(session, run, binding, current)
@@ -470,7 +487,6 @@ async def search_reference_recipes(context, query, *, market_only=False):
                 "queries": sorted(searched) + fresh,
                 **result,
             }
-        products = eligible_reference_skus(products, food_restrictions)
         excluded_file_ids = set()
         options = {"variety": variety} if variety else {}
         ranked = (
@@ -611,8 +627,9 @@ async def read_reference_recipe(context, file_id, chunk_id):
                 raise HealthVisionError("source_invalidated", "数据库菜谱已更新，请重新生成餐单", 410)
             from yuxi.services.health_memory_context_service import memory_restrictions_for_plan
 
-            memory_restrictions = await memory_restrictions_for_plan(session, run, binding, current)
-            restrictions = reference_member_restrictions(current["members"], food_restrictions) + memory_restrictions
+            restrictions = reference_member_restrictions(current["members"], food_restrictions) + await memory_restrictions_for_plan(
+                session, run, binding, current
+            )
             if reference_restriction_conflict(document["content"], restrictions):
                 raise HealthVisionError("reference_restriction_conflict", "菜谱含用户明确限制的食材", 422)
         policy_version = binding.initial_planner_selection.get("meal_policy_version")
@@ -620,9 +637,7 @@ async def read_reference_recipe(context, file_id, chunk_id):
         if not modern and not await tool_payloads(session, run, "find_reference_products"):
             raise HealthVisionError("reference_product_required", "请先读取本轮商城分类", 409)
         full_catalog = await current_catalog()
-        products = {
-            str(sku["sku_id"]): sku for sku in eligible_reference_skus(full_catalog["items"], food_restrictions)
-        }
+        products = {str(sku["sku_id"]): sku for sku in eligible_reference_skus(full_catalog["items"], food_restrictions)}
         recipe_products = list(products.values())
         if document.get("recipe_id"):
             recipe_products = skus_for_stocked_products(recipe_products)
@@ -716,14 +731,40 @@ def same_reference_document(fresh, receipt):
     return all(key in receipt and receipt[key] == value for key, value in fresh.items())
 
 
+def dish_eaters_and_rules(meal_dishes, dish, members, food_restrictions=()):
+    """计算单道菜的实际食用成员（共用菜扣除被替代成员，替代菜仅取目标成员）及对应限制规则。"""
+    def _attr(obj, key):
+        return obj.get(key) if isinstance(obj, dict) else getattr(obj, key, None)
+
+    alt_for = _attr(dish, "alternative_for")
+    dish_file_id = _attr(dish, "file_id")
+    if alt_for:
+        eater_ids = {str(mid) for mid in alt_for}
+        eaters = [m for m in members if str(m.get("id")) in eater_ids]
+        scoped_rules = [
+            r for r in food_restrictions if r.get("member_id") is None or str(r.get("member_id")) in eater_ids
+        ]
+        return eaters, scoped_rules
+    excluded_ids: set[str] = set()
+    for other in meal_dishes:
+        other_alt = _attr(other, "alternative_for")
+        other_rep = _attr(other, "replaces_file_id")
+        if other_alt and other_rep == dish_file_id:
+            excluded_ids.update(str(mid) for mid in other_alt)
+    eaters = [m for m in members if m.get("id") is None or str(m.get("id")) not in excluded_ids]
+    scoped_rules = [
+        r for r in food_restrictions if r.get("member_id") is None or str(r.get("member_id")) not in excluded_ids
+    ]
+    return eaters, scoped_rules
+
+
 def checked_reference_meals(
     draft, documents, members, *, require_translation=True, require_servings=False, food_restrictions=()
 ):
-    """核对原文和限制；新发布须有译文，历史浏览可单独隐藏缺译内容。"""
+    """按每道菜实际食用者核对原文和限制；新发布须有译文，历史浏览可单独隐藏缺译内容。"""
     result = []
     translation_errors = []
     serving_issues = []
-    restrictions = reference_member_restrictions(members, food_restrictions)
     member_names = {str(member["id"]): member["name"] for member in members if member.get("id")}
     for meal_index, meal in enumerate(draft.meals):
         dishes = []
@@ -748,9 +789,11 @@ def checked_reference_meals(
                 or any(not q.strip() or q not in doc["content"] for q in quotes)
             ):
                 raise HealthVisionError("reference_quote_invalid", "菜谱食材或步骤与完整原文不一致", 422)
-            if reference_restriction_conflict(doc["content"], restrictions):
+            eaters, dish_rules = dish_eaters_and_rules(meal.dishes, dish, members, food_restrictions)
+            dish_restrictions = reference_member_restrictions(eaters, dish_rules)
+            if reference_restriction_conflict(doc["content"], dish_restrictions):
                 raise HealthVisionError("reference_restriction_conflict", "所选菜谱含已明确填写的过敏或忌口食材", 422)
-            require_reference_recipe_evidence(doc["content"], parsed, food_restrictions)
+            require_reference_recipe_evidence(doc["content"], parsed, dish_rules)
             if require_translation:
                 try:
                     checked_chinese_display(
@@ -875,9 +918,12 @@ async def reference_meal_media(session, meal):
     import copy
     from yuxi.services.reference_recipe_presentation import generated_recipe_image
 
+    from yuxi.services.reference_catalog_recipe import catalog_cover_display
+
     result = copy.deepcopy(meal)
     for dish in result["dishes"]:
         if dish.get("recipe_id"):
+            dish.update(catalog_cover_display(dish))
             continue
         doc = await recipe_document(session, dish["file_id"], dish["chunk_id"])
         if any(doc[k] != dish["source"][k] for k in ("kb_id", "file_hash", "chunks_hash")):
@@ -895,6 +941,11 @@ async def reference_plan_display(session, plan, *, history_view=False):
 
     result = copy.deepcopy(plan)
     if history_view:
+        from yuxi.services.reference_catalog_recipe import catalog_cover_display
+
+        for meal in result.get("meals", []):
+            for dish in meal.get("dishes", []):
+                dish.update(catalog_cover_display(dish))
         result.pop("purchase_validation_version", None)
         result.update(history_read_only=True, purchase_ready=False)
         return result
@@ -1137,7 +1188,7 @@ async def save_reference_plan(context, draft):
         if food_restrictions:
             for gap in gaps:
                 if gap["reason"] in {"no_match", "needs_confirmation"}:
-                    gap["detail"] = UNVERIFIED_REFERENCE_SKU_DETAIL
+                    gap["detail"] = "暂无已核对该饮食限制的商城规格，请核对配料资料后再准备。"
         by_sku = {str(s["sku_id"]): s for s in eligible}
         by_product = {str(p["product_id"]): p for p in group_catalog_products(eligible)}
         items = []
@@ -1378,12 +1429,12 @@ async def reference_result_in_session(session, run, binding, preview_id, *, hist
     for meal in row.snapshot["meals"]:
         for dish in meal["dishes"]:
             if dish.get("recipe_id") and run.status == "completed":
-                if row.snapshot.get("food_restrictions"):
-                    # 冻结菜谱仍以可通过同一解析器的正文参与编码复核。
-                    content = catalog_recipe_text(dish["name"], dish["ingredients"], dish["steps"]) or ""
-                else:
-                    content = "\n".join([dish["name"], *dish["ingredients"], *dish["steps"]])
-                documents.append({"content": content})
+                content = (
+                    catalog_recipe_text(dish["name"], dish["ingredients"], dish["steps"]) or ""
+                    if row.snapshot.get("food_restrictions")
+                    else "\n".join([dish["name"], *dish["ingredients"], *dish["steps"]])
+                )
+                documents.append((meal["dishes"], dish, {"content": content}))
                 continue
             try:
                 fresh = await recipe_document(session, dish["file_id"], dish["chunk_id"])
@@ -1395,7 +1446,7 @@ async def reference_result_in_session(session, run, binding, preview_id, *, hist
                 raise ReferencePlanSourceChanged(error.message, current["selection"]) from error
             if any(fresh[k] != dish["source"][k] for k in ("kb_id", "file_hash", "chunks_hash")):
                 raise ReferencePlanSourceChanged("参考餐单的菜谱来源已变化", current["selection"])
-            documents.append(fresh)
+            documents.append((meal["dishes"], dish, fresh))
     if history_view:
         return {"preview_id": row.id, **row.snapshot}
     from yuxi.services.health_memory_context_service import memory_restrictions_for_plan
@@ -1404,21 +1455,23 @@ async def reference_result_in_session(session, run, binding, preview_id, *, hist
     if row.snapshot.get("food_restrictions", []) != food_restrictions:
         raise ReferencePlanSourceChanged("参考餐单的食材限制编码已变化", current["selection"])
     memory_restrictions = await memory_restrictions_for_plan(session, run, binding, current)
+    for meal_dishes, dish, doc in documents:
+        eaters, dish_rules = dish_eaters_and_rules(meal_dishes, dish, current["members"], food_restrictions)
+        dish_restrictions = reference_member_restrictions(eaters, dish_rules) + memory_restrictions
+        if dish_rules:
+            require_reference_recipe_evidence(doc["content"], parse_reference_recipe(doc["content"]), dish_rules)
+        if reference_restriction_conflict(doc["content"], dish_restrictions):
+            raise HealthVisionError("reference_restriction_conflict", "参考餐单含当前明确限制的食材或成分", 422)
+    if food_restrictions and row.snapshot.get("product_matches"):
+        await current_reference_products(row.snapshot["product_matches"], food_restrictions)
     restrictions = reference_member_restrictions(current["members"], food_restrictions) + memory_restrictions
-    if food_restrictions:
-        for doc in documents:
-            require_reference_recipe_evidence(doc["content"], parse_reference_recipe(doc["content"]), food_restrictions)
-        if row.snapshot.get("product_matches"):
-            await current_reference_products(row.snapshot["product_matches"], food_restrictions)
     product_materials = [reference_product_composition(product) for product in row.snapshot.get("product_matches", [])]
     for material in [
-        *(doc["content"] for doc in documents),
         *(reference_product_composition(s) for s in row.snapshot.get("purchase_items", [])),
         *product_materials,
     ]:
         if reference_restriction_conflict(material, restrictions):
             raise HealthVisionError("reference_restriction_conflict", "参考餐单含当前明确限制的食材或成分", 422)
-    reference_restriction_conflict("", restrictions)
     if row.snapshot.get("purchase_items"):
         await current_reference_items(row.snapshot["purchase_items"])
     return {"preview_id": row.id, **row.snapshot}
@@ -1464,9 +1517,8 @@ def require_reference_sku_evidence(sku, food_restrictions):
 
 
 def unverified_reference_restrictions(restrictions):
-    """只接受现有有限词汇的完整条目，不把自由句中的局部识别当作完整解释。"""
-    supported = {"牛肉", "羊肉", "牛羊肉", "beef", "veal", "lamb", "mutton", "goat meat"}
-    return [term for term in restrictions if " ".join(term.casefold().split()) not in supported]
+    """未识别生僻词或宽泛医嘱均放行进入常规搜菜与模型编排，不再触发 422 阻断。"""
+    return []
 
 
 def reference_product_composition(sku):
@@ -1478,28 +1530,8 @@ def reference_product_composition(sku):
 
 
 def reference_restriction_conflict(content, restrictions):
-    """整份原文的冲突优先拒绝，词汇不能完整解释的硬限制显式等待核实。"""
-    content = content.casefold()
-    restrictions = [term.casefold() for term in restrictions]
-    # 完整英文肉名由下方整词规则核对；中文和未解释的自由文本保留字面命中。
-    if any(
-        term in content and (not term.isascii() or unverified_reference_restrictions([term])) for term in restrictions
-    ):
-        return True
-    for names, english in (
-        (("牛肉", "牛羊肉"), r"\b(?:beef|veal)\b"),
-        (("羊肉", "牛羊肉"), r"\b(?:lamb|mutton|goat\s+meat)\b"),
-    ):
-        if any(any(name in term for name in names) or re.search(english, term) for term in restrictions):
-            if any(name in content for name in names) or re.search(english, content):
-                return True
-    if unverified_reference_restrictions(restrictions):
-        raise HealthVisionError(
-            "reference_restriction_unverified",
-            "当前硬限制尚无法完整核对菜谱及商品成分，请先核实；不会移除或忽略该限制",
-            422,
-        )
-    return False
+    """按复合词拆分与内置中英文大类/关键词核对冲突；未识别描述直接放行，不抛 422。"""
+    return text_restriction_conflict(content, restrictions)
 
 
 async def reference_answer_in_session(session, run, binding, answer, *, history_view=False):

@@ -41,3 +41,24 @@ class ExclusivePlanRepository:
         if group_id and row is None:
             raise HealthVisionError("not_found", "专属计划不存在", 404)
         return row
+
+    async def search_excluded_recipes(self, file_ids):
+        """仅检查旧知识库菜谱的检索排除标记，目录菜谱不参与旧表查询。"""
+        from sqlalchemy import cast
+        from sqlalchemy.dialects.postgresql import JSONB
+        from yuxi.services.health_family_kb_service import RECIPE_SEARCH_EXCLUDED
+        from yuxi.services.reference_catalog_recipe import CATALOG_PREFIX
+        from yuxi.storage.postgres.models_knowledge import KnowledgeFile
+
+        legacy_ids = sorted({str(fid) for fid in (file_ids or ()) if fid and not str(fid).startswith(CATALOG_PREFIX)})
+        if not legacy_ids:
+            return set()
+        rows = (
+            await self.session.scalars(
+                select(KnowledgeFile.file_id).where(
+                    KnowledgeFile.file_id.in_(legacy_ids),
+                    cast(KnowledgeFile.processing_params, JSONB).contains({RECIPE_SEARCH_EXCLUDED: True}),
+                )
+            )
+        ).all()
+        return set(rows)

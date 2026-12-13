@@ -5,11 +5,25 @@ import re
 from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_HALF_UP
 
+from sqlalchemy import select
+
 from yuxi.repositories.family_repository import FamilyRepository
 from yuxi.services.daily_commerce_service import current_catalog, sku_matches_plan
 from yuxi.services.family_service import FamilyService
 from yuxi.services.health_nutrition_service import input_fingerprint
+from yuxi.services.health_vision_service import health_vision_service
 from yuxi.services.health_vision_types import HealthVisionError
+from yuxi.services.recipe_translation_service import (
+    cached_chinese_display,
+    checked_chinese_display,
+    needs_translation,
+    translation_key,
+)
+from yuxi.services.reference_food_restrictions import (
+    coded_sku_issue,
+    extract_descriptive_guidance,
+    resolve_reference_food_restrictions,
+)
 from yuxi.services.reference_meal_composition import (
     is_plain_reference_staple,
     reference_meal_targets,
@@ -17,6 +31,7 @@ from yuxi.services.reference_meal_composition import (
 )
 from yuxi.services.reference_meal_plan_service import (
     checked_reference_meals,
+    dish_eaters_and_rules,
     recipe_document,
     reference_context_in_session,
     reference_member_restrictions,
@@ -40,8 +55,9 @@ from yuxi.services.reference_recipe_matching import (
 from yuxi.services.reference_recipe_variety import validate_variety, variety_context
 
 from yuxi.services.exclusive_plan_types import EXCLUSIVE_PLAN_DAYS
+from yuxi.storage.postgres.models_health import HealthRecipeTranslation
 
-REFERENCE_POLICY = {"version": "exclusive-week-v1", "hash": "exclusive-week-v1", "day_count": EXCLUSIVE_PLAN_DAYS}
+REFERENCE_POLICY = {"version": "exclusive-week-v1", "hash": "exclusive-week-v2", "day_count": EXCLUSIVE_PLAN_DAYS}
 TIER_TARGETS = {
     "economy": "以较低食材费用为目标",
     "standard": "以适中食材费用为目标",
@@ -55,20 +71,26 @@ PRICE_NOTICE = (
 
 
 async def exclusive_reference_context(session, uid, fid, *, day=None, start_date=None, load_documents=True):
-    """复用今日餐单授权边界，来源不依赖审核配方或采购目录。"""
+    """复用今日餐单授权边界，展开年龄段、慢病、目标及双层食材限制。"""
     family, _ = await FamilyService(session, uid).context(fid)
     diners = sorted((family.settings or {}).get("default_diners", []))
     if not diners:
         raise HealthVisionError("reference_member_required", "请先选择家庭默认就餐成员", 422)
     anchor = await FamilyRepository(session).linked_health_member(fid, diners[0])
     selection = ReferenceSelection(family_id=fid, plan_date=day or date.today(), participant_ids=diners)
-    current = await reference_context_in_session(session, uid, anchor, selection.model_dump(mode="json"))
+    current = await reference_context_in_session(
+        session, uid, anchor, selection.model_dump(mode="json"), include_age_bands=True
+    )
     from yuxi.services.health_memory_context_service import account_plan_restrictions
 
     memories = await account_plan_restrictions(session, uid, current)
     if memories:
         current["sources"]["memory_restrictions"] = memories
     current["memory_restrictions"] = [fact["restriction"] for fact in memories]
+    current["food_restrictions"] = await resolve_reference_food_restrictions(current["members"], memories)
+    current["descriptive_guidance"] = extract_descriptive_guidance(current["members"], memories)
+    vision_cfg = await health_vision_service.configuration(session)
+    meal_plan_model = (vision_cfg.get("meal_plan") or {}).get("model")
     sources = {
         "members": {
             source["health_member_id"]: {
@@ -85,11 +107,43 @@ async def exclusive_reference_context(session, uid, fid, *, day=None, start_date
         if load_documents
         else []
     )
+    translations_by_key = {}
+    if load_documents and documents:
+        en_dishes = {}
+        for doc in documents:
+            parsed = doc.get("parsed")
+            if parsed is None or parsed.review_sections:
+                continue
+            if any(needs_translation(t) for t in (parsed.name, *parsed.ingredients, *parsed.steps)):
+                dish_obj = {
+                    "name": parsed.name,
+                    "ingredients": list(parsed.ingredients),
+                    "steps": list(parsed.steps),
+                    "portion_quote": None,
+                    "nutrition_quote": None,
+                    "source": {**doc["source"], "chunks_hash": doc["chunks_hash"]},
+                }
+                en_dishes[translation_key(dish_obj)] = dish_obj
+        if en_dishes:
+            records = (
+                await session.scalars(
+                    select(HealthRecipeTranslation).where(HealthRecipeTranslation.id.in_(list(en_dishes)))
+                )
+            ).all()
+            for rec in records:
+                dish_obj = en_dishes.get(rec.id)
+                if dish_obj is not None and rec.source == dish_obj["source"]:
+                    try:
+                        translations_by_key[rec.id] = checked_chinese_display(dish_obj, rec.display)
+                    except (HealthVisionError, ValueError):
+                        continue
     return {
         "mode": "reference",
         "selection": selection,
         "sources": sources,
         "current": current,
+        "meal_plan_model": meal_plan_model,
+        "translations_by_key": translations_by_key,
         "basis_hash": input_fingerprint(
             {
                 "sources": current["sources"],
@@ -123,17 +177,42 @@ def generate_reference_day(context, tier, previous, seed, catalog, *, cost_cache
     history = [(selection["family_id"], entry["day"]["plan_date"], entry["meals"]) for entry in previous[-14:]]
     variety = variety_context(history, selection, context["current"]["members"])
     variety["seed"] += f":{seed}:{tier}"
-    restrictions = reference_member_restrictions(context["current"]["members"]) + context["current"].get(
-        "memory_restrictions", []
-    )
-    reference_restriction_conflict("", restrictions)
+    food_restrictions = context["current"].get("food_restrictions") or []
+    restrictions = reference_member_restrictions(context["current"]["members"], food_restrictions) + context[
+        "current"
+    ].get("memory_restrictions", [])
     variety["restrictions"] = restrictions
+    if food_restrictions:
+        variety["food_restrictions"] = food_restrictions
+    translations_by_key = context.get("translations_by_key")
+    eligible_docs = context["documents"]
+    if translations_by_key is not None:
+        filtered_docs = []
+        for doc in eligible_docs:
+            parsed = doc.get("parsed")
+            if parsed is None or parsed.review_sections:
+                continue
+            if any(needs_translation(t) for t in (parsed.name, *parsed.ingredients, *parsed.steps)):
+                tkey = translation_key(
+                    {
+                        "name": parsed.name,
+                        "ingredients": list(parsed.ingredients),
+                        "steps": list(parsed.steps),
+                        "portion_quote": None,
+                        "nutrition_quote": None,
+                        "source": {**doc["source"], "chunks_hash": doc["chunks_hash"]},
+                    }
+                )
+                if tkey not in translations_by_key:
+                    continue
+            filtered_docs.append(doc)
+        eligible_docs = filtered_docs
     ranked = rank_prepared_reference_recipes(
-        context["documents"],
+        eligible_docs,
         None,
         set(),
         "",
-        len(context["documents"]),
+        len(eligible_docs),
         {},
         variety=variety,
     )
@@ -223,12 +302,15 @@ async def prepare_reference_day(session, context, entry, catalog, *, product_ind
                 raise HealthVisionError("reference_quote_invalid", "菜谱完整原文暂时无法完整解析", 422)
             dish.update(name=parsed.name, ingredients=list(parsed.ingredients), steps=list(parsed.steps))
     await validate_reference_days(session, context, [entry])
+    food_restrictions = context["current"].get("food_restrictions") or []
     entry["procurement"] = reference_procurement(
         entry["meals"],
         catalog,
-        reference_member_restrictions(context["current"]["members"])
+        reference_member_restrictions(context["current"]["members"], food_restrictions)
         + context["current"].get("memory_restrictions", []),
         product_index=product_index,
+        members=context["current"]["members"],
+        food_restrictions=food_restrictions,
     )
 
 
@@ -251,7 +333,7 @@ async def validate_reference_days(session, context, entries):
 
 
 async def validate_reference_day(session, context, entry, *, require_translation=True):
-    """浏览只验证当天原谱及三餐组成，不冒充整期跨日校验。"""
+    """浏览只验证当天原谱及三餐组成，保留个人替代菜字段与缓存中文译文。"""
     if entry.get("mode") != "reference":
         raise HealthVisionError("source_invalidated", "旧版计划需重新准备", 410)
     if sorted(meal["meal_type"] for meal in entry["meals"]) != ["breakfast", "dinner", "lunch"]:
@@ -263,17 +345,38 @@ async def validate_reference_day(session, context, entry, *, require_translation
             continue
         dishes = []
         for dish in meal["dishes"]:
-            await verified_reference_document(session, context, dish)
-            dishes.append({key: dish[key] for key in ("file_id", "chunk_id", "name", "ingredients", "steps")})
+            doc = await verified_reference_document(session, context, dish)
+            payload_dish = {key: dish[key] for key in ("file_id", "chunk_id", "name", "ingredients", "steps")}
+            if dish.get("alternative_for"):
+                payload_dish["alternative_for"] = list(dish["alternative_for"])
+                payload_dish["replaces_file_id"] = dish.get("replaces_file_id")
+            if dish.get("display_zh"):
+                payload_dish["display_zh"] = dish["display_zh"]
+            elif require_translation and any(
+                needs_translation(t)
+                for t in (payload_dish["name"], *payload_dish["ingredients"], *payload_dish["steps"])
+            ):
+                source_meta = {
+                    k: doc[k] for k in ("file_id", "chunk_id", "kb_id", "filename", "file_hash", "chunks_hash")
+                }
+                cached_zh = await cached_chinese_display(
+                    session,
+                    {**payload_dish, "portion_quote": None, "nutrition_quote": None, "source": source_meta},
+                )
+                if cached_zh is not None:
+                    payload_dish["display_zh"] = cached_zh
+            dishes.append(payload_dish)
         meals.append(ReferenceMeal.model_validate({"meal_type": meal["meal_type"], "dishes": dishes}))
     from types import SimpleNamespace
 
+    food_restrictions = context["current"].get("food_restrictions") or ()
     checked = (
         checked_reference_meals(
             SimpleNamespace(meals=meals),
             documents,
             context["current"]["members"],
             require_translation=require_translation,
+            food_restrictions=food_restrictions,
         )
         if meals
         else []
@@ -303,12 +406,19 @@ async def verified_reference_document(session, context, dish):
     return document
 
 
-def reference_procurement(meals, catalog, restrictions=(), *, product_index=None):
-    """保留每道菜的原谱食材；以明确克重和单食材包装计算部分小计。"""
+def reference_procurement(meals, catalog, restrictions=(), *, product_index=None, members=None, food_restrictions=()):
+    """保留每道菜的原谱食材；以明确克重和单食材包装计算部分小计，并按实际食用者核对限制。"""
     index = product_index if product_index is not None else ReferenceProductIndex(catalog["items"])
     rows, groups = [], {}
+    global_restrictions = [r for r in (food_restrictions or ()) if r.get("member_id") is None]
     for meal in meals:
-        for dish in meal["dishes"]:
+        meal_dishes = meal["dishes"]
+        for dish in meal_dishes:
+            dish_eaters, dish_rules = (
+                dish_eaters_and_rules(meal_dishes, dish, members, food_restrictions)
+                if members is not None
+                else (None, list(food_restrictions or ()))
+            )
             for line in dish["ingredients"]:
                 food = ingredient_food_for_products(line, catalog["items"], index=index)
                 row = {
@@ -325,14 +435,38 @@ def reference_procurement(meals, catalog, restrictions=(), *, product_index=None
                         status="self_prepare", detail="烹饪用水，自行准备" if food == "水" else "原谱可选食材，自行决定"
                     )
                     continue
-                group = groups.setdefault(food or line, {"food": food, "rows": [], "grams": Decimal(0), "known": True})
+                group = groups.setdefault(
+                    food or line,
+                    {
+                        "food": food,
+                        "rows": [],
+                        "grams": Decimal(0),
+                        "known": True,
+                        "eaters": [],
+                        "rules": list(global_restrictions),
+                    },
+                )
                 group["rows"].append(row)
+                if dish_eaters is not None:
+                    seen_eater_ids = {m.get("id") for m in group["eaters"]}
+                    for m in dish_eaters:
+                        if m.get("id") not in seen_eater_ids:
+                            group["eaters"].append(m)
+                            seen_eater_ids.add(m.get("id"))
+                for r in dish_rules:
+                    if r not in group["rules"]:
+                        group["rules"].append(r)
                 grams = explicit_grams(line)
                 group["known"] &= grams is not None
                 group["grams"] += grams or Decimal(0)
     matched, gaps = [], []
     for group in groups.values():
-        item, reason, detail = price_ingredient_group(group, index, catalog, restrictions)
+        group_restrictions = (
+            reference_member_restrictions(group["eaters"], group["rules"]) if members is not None else restrictions
+        )
+        item, reason, detail = price_ingredient_group(
+            group, index, catalog, group_restrictions, food_restrictions=group["rules"]
+        )
         if item:
             matched.append(item)
         for row in group["rows"]:
@@ -442,7 +576,7 @@ def explicit_grams(line):
     return grams if grams > 0 else None
 
 
-def price_ingredient_group(group, index, catalog, restrictions):
+def price_ingredient_group(group, index, catalog, restrictions, *, food_restrictions=()):
     """采购事实不足时返回缺口，不让附加匹配影响菜单。"""
 
     def gap(reason, detail):
@@ -482,7 +616,9 @@ def price_ingredient_group(group, index, catalog, restrictions):
         if not sku_matches_plan(sku, requirements):
             reasons.add("specification_unconfirmed")
             continue
-        if reference_restriction_conflict(reference_product_composition(sku), restrictions):
+        if coded_sku_issue(sku, food_restrictions) or reference_restriction_conflict(
+            reference_product_composition(sku), restrictions
+        ):
             reasons.add("product_restriction_conflict")
             continue
         mapping = mappings[0]

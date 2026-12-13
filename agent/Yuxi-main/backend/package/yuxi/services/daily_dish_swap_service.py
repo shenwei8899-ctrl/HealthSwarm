@@ -516,33 +516,168 @@ async def meal_context(session, uid, family_id, day, meal_type, members):
     return current
 
 
+_STRICT_NON_MEAL_SUFFIX_ZH = re.compile(
+    r"(?:酱|汁|料油|葱油|花椒油|辣椒油|辣油|油泼辣子|调味料|调味粉|腌料|蘸料|卤水|面糊|填馅|馅料|"
+    r"糖水|奶冻|果冻|布丁|奶昔|冰沙|冰淇淋|雪糕|爆米花|糖渍|冰茶|气泡水|苏打水?|柠檬水|漂浮饮|"
+    r"蛋挞|蛋糕|司康|舒芙蕾|甜品|甜点|果茶|奶茶|花茶|凉茶|果饮|茶饮|饮|酒|冻)$"
+)
+_NON_MEAL_NAME_ZH = re.compile(
+    r"(?:鸡尾酒|长岛冰茶|菲士|莫吉托|玛格丽特|血腥玛丽|马天尼|威士忌|伏特加|朗姆酒|龙舌兰|白兰地|"
+    r"气泡水|苏打水?|柠檬水|漂浮饮|奶昔|冰沙|果汁|果茶|奶茶|花茶|凉茶|果饮|茶饮|咖啡|拿铁|摩卡|卡布奇诺|"
+    r"糖水|奶冻|果冻|布丁|冰淇淋|雪糕|圣代|慕斯|提拉米苏|芝士蛋糕|奶油蛋糕|曲奇|马卡龙|泡芙|蛋挞|"
+    r"爆米花|糖渍|蜜饯|果酱|糖浆|调味料|调味粉|蘸料|蘸汁|料汁|糖醋汁|料油|葱油|花椒油|辣椒油|油泼辣子|"
+    r"辣椒酱|烧烤酱|番茄酱|沙拉酱|蛋黄酱|蒜蓉酱|豆瓣酱|蘸酱|抹酱|卤水|司康|舒芙蕾|甜品|甜点)"
+    r"|(?:茶)$"
+)
+_NON_MEAL_NAME_EN = re.compile(
+    r"\b(?:cocktails?|smoothies?|milkshakes?|lemonades?|sodas?|iced\s+tea|coffees?|lattes?|"
+    r"ice\s+creams?|puddings?|jell(?:y|ies)|mousses?|cheesecakes?|cookies?|brownies?|cupcakes?|"
+    r"scones?|souffl[eé]s?|desserts?|popcorn|jams?|marmalades?|syrups?|seasonings?|marinades?|dressings?)\b"
+    r"|\b(?:sauce|glaze|dip|batter|filling)$",
+    re.I | re.ASCII,
+)
+_MEAT_SCRUB_ZH = re.compile(
+    r"蚝油|鱼露|鱼香|鸡精|鸡粉|鸡汁|鸡腿菇|海鲜菇|蟹味菇|素鸡|化猪油|猪油|高汤|浓汤宝|"
+    r"肉桂|肉豆蔻|牛油果|牛蒡|牛奶|奶油|黄油|蜗牛|羊奶|羊肚菌|虾片|"
+    r"龙眼肉|桂圆肉|果肉|椰肉|瓜肉|桃肉|杏肉|枣肉|"
+    r"鸡蛋|鸭蛋|鹅蛋|鹌鹑蛋|咸鸭蛋|松花蛋|鸡蛋白|鸡蛋黄|鸡蛋液"
+)
+_MEAT_SCRUB_EN = re.compile(
+    r"\b(?:oyster\s+sauce|fish\s+sauce|chicken\s+(?:bouillon|powder|seasoning|stock|broth)|"
+    r"beef\s+(?:bouillon|stock|broth)|nutmeg|beefsteak\s+tomato(?:es)?|eggplants?|coconut\s+meat)\b",
+    re.I | re.ASCII,
+)
+_SOUP_ZH = re.compile(r"汤|(?<!蛋)羹|湯|煲汤|炖汤")
+_SOUP_EN = re.compile(r"\b(?:soups?|broths?|chowders?|bisques?)\b", re.I | re.ASCII)
+_SALAD_ZH = re.compile(r"沙拉|沙律|凉拌|涼拌|拍黄瓜|凉菜|拌菜")
+_SALAD_EN = re.compile(r"\b(?:salads?|coleslaw|slaw)\b", re.I | re.ASCII)
+_STAPLE_ZH = re.compile(
+    r"饭|飯|粥|稀饭|泡面|方便面|面条|面线|拉面|拌面|炒面|汤面|焖面|油泼面|热干面|刀削面|担担面|炸酱面|"
+    r"阳春面|意面|乌冬面|荞麦面|冷面|凉面|宽面|细面|挂面|麵|米粉|河粉|米线|炒粉|肠粉|吐司|面包|三明治|汉堡|"
+    r"贝果|法棍|馒头|花卷|馍|包子|煎包|小笼包|生煎|饺子|水饺|蒸饺|煎饺|锅贴|馄饨|云吞|抄手|烧麦|烧卖|寿司|"
+    r"煎饼|手抓饼|葱油饼|馅饼|烙饼|发面饼|薄饼|卷饼|烤饼|(?<!肉)(?<!鱼)(?<!虾)(?<!藕)饼(?!干)|"
+    r"发糕|年糕|米糕|紫米糕|糍粑|粽子|汤圆|元宵|燕麦|披萨|红薯|紫薯|窝窝头"
+)
+_STAPLE_EN = re.compile(
+    r"\b(?:rice|risotto|pasta|spaghetti|macaroni|penne|lasagna|noodles?|ramen|udon|bread|toast|"
+    r"sandwich(?:es)?|burgers?|bagels?|buns?|dumplings?|wontons?|sushi|pancakes?|waffles?|crepes?|"
+    r"oatmeal|porridge|congee|pizza|wraps?|tortillas?|tacos?|burritos?|quinoa|couscous)\b",
+    re.I | re.ASCII,
+)
+_MEAT_ZH = re.compile(
+    r"鸡|雞|鸭|鴨|鹅|鵝|牛|羊|猪|豬|排骨|子排|小排|肋排|猪蹄|猪脚|肘子|五花肉|里脊|梅花肉|"
+    r"瘦肉|肥肉|肥瘦肉|三层肉|肉末|肉丝|肉片|肉丁|肉丸|肉圆|肉饼|肉串|培根|火腿|腊肉|咸肉|"
+    r"香肠|腊肠|午餐肉|兔肉|驴肉|鹿肉|豚|肫|腰花|猪肝|鸡肝|鸭肝|鹅肝|猪肚|肥肠|毛肚|猪血|鸭血|乳鸽|鸽肉|鸭掌|鸡爪|凤爪|鸡翅|鸡腿|鸡胸|叉烧|扣肉|"
+    r"红烧肉|回锅肉|腐乳肉|东坡肉|晾干肉|鹅黄肉|肉(?=$|[丝片丁末丸饼排卷块条串馅脯干松锅煲])|"
+    r"鱼|魚|三文鱼|鳕鱼|鲈鱼|带鱼|黄鱼|鲫鱼|鲤鱼|草鱼|黑鱼|金枪鱼|鳗鱼|鲳鱼|沙丁鱼|秋刀鱼|巴沙鱼|多宝鱼|"
+    r"虾|蝦|蟹|螃蟹|大闸蟹|贝|蛤蜊|蛤蛎|花甲|牡蛎|生蚝|扇贝|青口|贻贝|海参|鱿鱼|墨鱼|章鱼|鲍鱼|"
+    r"海鲜|水产|小龙虾|龙虾|田螺|海螺|海蜇|海蛰"
+)
+_MEAT_EN = re.compile(
+    r"\b(?:chicken|duck|goose|turkey|beef|veal|steak|sirloin|brisket|pork|bacon|ham|sausage|ribs?|"
+    r"lamb|mutton|goat|rabbit|meatballs?|fish|salmon|cod|tilapia|trout|tuna|halibut|sardines?|"
+    r"anchov(?:y|ies)|mackerel|eel|shrimps?|prawns?|crabs?|lobsters?|crawfish|crayfish|"
+    r"clams?|mussels?|oysters?|scallops?|squids?|calamari|octopus|abalone|seafood|shellfish)\b",
+    re.I | re.ASCII,
+)
+_EGG_ZH = re.compile(
+    r"鸡蛋(?!花)|鸭蛋|鹅蛋|鹌鹑蛋|蒸蛋|炒蛋|煎蛋|煮蛋|水煮蛋|荷包蛋|茶叶蛋|卤蛋|咸蛋|皮蛋|"
+    r"蛋羹|蛋卷|蛋饼|班尼迪克蛋|厚蛋烧|玉子烧|滑蛋|烘蛋|摊蛋|卧蛋|雾中蛋"
+)
+_EGG_EN = re.compile(
+    r"\b(?:eggs?|omelets?|omelettes?|frittatas?|shakshuka|scrambled\s+eggs?|poached\s+eggs?|"
+    r"boiled\s+eggs?|fried\s+eggs?|eggs?\s+benedict)\b",
+    re.I | re.ASCII,
+)
+_SAVORY_COOKING_ZH = re.compile(r"炒|蒸|煮|煎|炖|卤|烤|拌|烧|焖|扒|溜|焗|滑|卧|摊|烘")
+_VEG_ZH = re.compile(
+    r"素炒|清炒|炝炒|白灼|干煸|地三鲜|荷塘月色|三丝|素什锦|罗汉斋|蔬菜|时蔬|青菜|小青菜|上海青|"
+    r"油菜|生菜|油麦菜|空心菜|通菜|菠菜|苋菜|茼蒿|木耳菜|芹菜|西芹|韭菜|韭黄|蒜苔|蒜薹|蒜苗|"
+    r"白菜|大白菜|小白菜|娃娃菜|奶白菜|包菜|圆白菜|卷心菜|紫甘蓝|甘蓝|西兰花|花菜|菜花|茄子|"
+    r"番茄|西红柿|黄瓜|青瓜|西葫芦|角瓜|丝瓜|苦瓜|冬瓜|南瓜|佛手瓜|土豆|马铃薯|洋芋|胡萝卜|"
+    r"白萝卜|青萝卜|萝卜|莲藕|藕|山药|芋头|莴笋|莴苣|茭白|荸荠|慈菇|豆角|四季豆|豇豆|扁豆|芸豆|"
+    r"荷兰豆|甜豆|豌豆|毛豆|蚕豆|黄豆芽|绿豆芽|豆芽|青椒|红椒|彩椒|甜椒|尖椒|辣椒|秋葵|芦笋|"
+    r"竹笋|春笋|冬笋|笋|木耳|黑木耳|银耳|香菇|冬菇|平菇|金针菇|杏鲍菇|口蘑|茶树菇|鸡腿菇|"
+    r"海鲜菇|蟹味菇|滑子菇|白玉菇|蘑菇|菌菇|豆腐|豆干|香干|豆皮|腐竹|千张|百叶|素鸡|面筋|烤麸|"
+    r"豆泡|海带|紫菜|裙带菜|魔芋|洋葱|黄豆|玉米粒"
+)
+_VEG_EN = re.compile(
+    r"\b(?:vegetables?|veggies?|spinach|broccoli|cauliflower|cabbage|bok\s+choy|kale|lettuce|"
+    r"celery|chives?|leeks?|eggplants?|aubergines?|tomatoes?|cucumbers?|zucchinis?|courgettes?|"
+    r"squash|pumpkins?|potatoes?|carrots?|radish(?:es)?|turnips?|lotus\s+root|yams?|taro|"
+    r"green\s+beans?|snow\s+peas?|peas?|edamame|bean\s+sprouts?|bell\s+peppers?|peppers?|"
+    r"okra|asparagus|bamboo\s+shoots?|mushrooms?|shiitake|tofu|tempeh|seitan|seaweed|kelp|onions?)\b",
+    re.I | re.ASCII,
+)
+_STAPLE_ING_ZH = re.compile(r"大米|糯米|黑米|糙米|小米|面粉|面条|挂面|意面|米粉|燕麦|红薯|紫薯")
+
+
+def _scrub_meat_false_positives(text: str) -> str:
+    return _MEAT_SCRUB_EN.sub(" ", _MEAT_SCRUB_ZH.sub(" ", text or ""))
+
+
+def _has_meat(text: str) -> bool:
+    cleaned = _scrub_meat_false_positives(text)
+    return bool(_MEAT_ZH.search(cleaned) or _MEAT_EN.search(cleaned))
+
+
+def _has_egg(text: str) -> bool:
+    cleaned = _MEAT_SCRUB_EN.sub(" ", text or "")
+    return bool(_EGG_ZH.search(cleaned) or _EGG_EN.search(cleaned))
+
+
+def _has_veg(text: str) -> bool:
+    return bool(_VEG_ZH.search(text or "") or _VEG_EN.search(text or ""))
+
+
 def recipe_kind(name, ingredients):
-    """只识别明确菜品类型，未识别时不猜测可互换关系。"""
-    meat = (
-        r"鸡|雞|鸭|鴨|牛肉|牛腩|羊肉|猪肉|豬肉|排骨|鱼|魚|虾|蝦|蟹|海鲜|蛤蜊|"
-        r"\b(?:chicken|beef|pork|lamb|fish|salmon|cod|shrimp|turkey|crab|clam|seafood)\b"
+    """按菜名与食材识别明确的正餐菜品类型（含独立蛋类），排除酱料/饮品/甜品，无依据时返回 None。"""
+    raw_name = (name or "").strip()
+    if not raw_name:
+        return None
+    base_name = re.sub(r"（[^）]*）|\([^)]*\)", "", raw_name).strip() or raw_name
+    ing_text = " ".join(str(item) for item in (ingredients or ()) if item)
+
+    if _STRICT_NON_MEAL_SUFFIX_ZH.search(base_name) or base_name == "鸡蛋花":
+        return None
+    has_main_anchor = bool(
+        _STAPLE_ZH.search(base_name)
+        or _STAPLE_EN.search(base_name)
+        or _SOUP_ZH.search(base_name)
+        or _SOUP_EN.search(base_name)
+        or _SALAD_ZH.search(base_name)
+        or _SALAD_EN.search(base_name)
+        or _has_meat(base_name)
     )
-    for kind, pattern in (
-        ("汤羹", r"汤|羹|湯|\b(?:soup|broth|chowder)\b"),
-        ("凉菜沙拉", r"沙拉|沙律|凉拌|涼拌|\bsalads?\b"),
-        (
-            "主食",
-            r"饭|飯|面条|麵|吐司|馒头|饼|粥|意面|米粉|\b(?:rice|pasta|noodles|bread|toast|pancakes|oatmeal|pizza)\b",
-        ),
-        (
-            "荤菜",
-            meat,
-        ),
-        (
-            "素菜",
-            r"荷塘月色|蔬菜|时蔬|菠菜|西兰花|茄子|豆腐|白菜|黄瓜|蘑菇|芦笋|"
-            r"\b(?:vegetables|spinach|broccoli|tofu|cabbage|eggplant|zucchini|asparagus)\b",
-        ),
-    ):
-        if re.search(pattern, name, re.I):
-            if kind == "素菜" and re.search(meat, " ".join(ingredients), re.I):
-                return "荤菜"
-            return kind
+    if not has_main_anchor and (_NON_MEAL_NAME_ZH.search(base_name) or _NON_MEAL_NAME_EN.search(base_name)):
+        return None
+
+    if _SOUP_ZH.search(base_name) or _SOUP_EN.search(base_name):
+        return "汤羹"
+    if _SALAD_ZH.search(base_name) or _SALAD_EN.search(base_name):
+        return "凉菜沙拉"
+    if _STAPLE_ZH.search(base_name) or _STAPLE_EN.search(base_name):
+        return "主食"
+    if _has_meat(base_name):
+        return "荤菜"
+    if _has_egg(base_name):
+        return "荤菜" if _has_meat(ing_text) else "蛋类"
+    if _has_veg(base_name):
+        if _has_meat(ing_text):
+            return "荤菜"
+        if _has_egg(ing_text) and _SAVORY_COOKING_ZH.search(base_name):
+            return "蛋类"
+        return "素菜"
+
+    if ing_text.strip():
+        if _has_meat(ing_text):
+            return "荤菜"
+        if _has_egg(ing_text) and _SAVORY_COOKING_ZH.search(base_name):
+            return "蛋类"
+        if _has_veg(ing_text):
+            return "素菜"
+        if _STAPLE_ING_ZH.search(ing_text) or _STAPLE_EN.search(ing_text):
+            return "主食"
     return None
 
 

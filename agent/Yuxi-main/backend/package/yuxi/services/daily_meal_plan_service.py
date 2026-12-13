@@ -449,13 +449,17 @@ def dish_swappable(dish, meal_type, plan, meal_item=None):
 
 def daily_plan_response(plan):
     """只返回页面所需的来源标识，保留服务端内部的原始回执。"""
+    from yuxi.services.reference_catalog_recipe import catalog_cover_display
+
     meals = []
     for item in plan["meals"]:
         ref = {key: value for key, value in item["source"].items() if key in {"kind", "id", "version"}}
         meal = {key: value for key, value in item["meal"].items() if key != "dishes"}
         meal["dishes"] = [
             {
-                **{key: value for key, value in dish.items() if key not in {"origin", "recipe_image_key"}},
+                **catalog_cover_display(
+                    {key: value for key, value in dish.items() if key not in {"origin", "recipe_image_key"}}
+                ),
                 "swappable": dish_swappable(dish, item["meal_type"], plan, item),
             }
             for dish in item["meal"]["dishes"]

@@ -23,6 +23,7 @@ from yuxi.services.health_initial_meal_plan_service import initial_catalog_in_se
 from yuxi.services.health_nutrition_service import input_fingerprint
 from yuxi.services.health_vision_service import health_vision_service
 from yuxi.services.health_vision_types import HealthVisionError
+from yuxi.services.recipe_translation_service import cached_chinese_displays, translation_key
 from yuxi.services.task_service import tasker
 from yuxi.services.service_notice_service import require_service_notice
 from yuxi.storage.postgres.manager import pg_manager
@@ -69,7 +70,14 @@ async def start_exclusive_plan(uid, fid, data, *, only_missing=False, required_m
         if previous and (previous.policy != policy or previous.basis_hash != context["basis_hash"]):
             raise HealthVisionError("source_version_conflict", "档案已变化，请重新发起计划请求", 409)
         row = requested
-        if row and row.policy.get("version") in {"agent-preview-v1", "exclusive-reference-v2"} and previous is None:
+        if (
+            row
+            and (
+                row.policy.get("version") in {"agent-preview-v1", "exclusive-reference-v2"}
+                or (row.policy.get("version") == PREVIEW_POLICY["version"] and row.policy != PREVIEW_POLICY)
+            )
+            and previous is None
+        ):
             row = None
         if row and row.basis_hash != context["basis_hash"]:
             raise HealthVisionError("source_version_conflict", "档案或计划规则已变化，请重新准备", 409)
@@ -118,7 +126,7 @@ async def start_exclusive_plan(uid, fid, data, *, only_missing=False, required_m
     return result
 
 
-async def read_exclusive_plan(uid, fid, group_id=None, *, tier=None):
+async def read_exclusive_plan(uid, fid, group_id=None, *, tier=None, chinese_display=False):
     """读回同一任务；不因刷新、切档或返回重新生成。"""
     async with pg_manager.get_async_session_context() as session:
         repo = ExclusivePlanRepository(session, uid, fid)
@@ -128,7 +136,9 @@ async def read_exclusive_plan(uid, fid, group_id=None, *, tier=None):
             return {"status": "empty", "group_id": None, "plans": []}
         if tier is None and row.progress.get("roster_update") and row.status in {"generating", "failed"}:
             return project_group(row, row.sources)
-        if row.policy.get("version") in {"agent-preview-v1", "exclusive-reference-v2"}:
+        if row.policy.get("version") in {"agent-preview-v1", "exclusive-reference-v2"} or (
+            row.policy.get("version") == PREVIEW_POLICY["version"] and row.policy != PREVIEW_POLICY
+        ):
             if tier is not None:
                 raise HealthVisionError("source_invalidated", "计划口径已更新，请重新准备", 410)
             return {"status": "stale", "group_id": row.id, "plans": [], "message": "计划口径已更新，请重新准备"}
@@ -165,7 +175,20 @@ async def read_exclusive_plan(uid, fid, group_id=None, *, tier=None):
                     raise
                 return {"status": "stale", "group_id": row.id, "plans": [], "message": error.message}
         if tier is not None:
-            return project_preview(row, tier, context["sources"], current=context["current"])
+            displays = None
+            search_excluded_ids = ()
+            if chinese_display:
+                dishes = [
+                    dish
+                    for entry in row.progress.get("tiers", {}).get(tier, [])
+                    for meal in entry["meals"]
+                    for dish in meal["dishes"]
+                ]
+                displays = await cached_chinese_displays(session, dishes)
+                search_excluded_ids = await repo.search_excluded_recipes({dish["file_id"] for dish in dishes})
+            return project_preview(
+                row, tier, context["sources"], current=context["current"], displays=displays, search_excluded_ids=search_excluded_ids
+            )
         return project_group(row, context["sources"], current=context["current"])
 
 
@@ -306,11 +329,71 @@ def project_group(row, sources, *, current=None):
     }
 
 
-def project_preview(row, tier, sources, *, current=None):
-    """返回完整每日原谱、食材、采购缺口和部分小计。"""
+def member_name_lookup(sources, current=None) -> dict[str, str]:
+    """将家庭成员 ID 或健康档案 ID 映射为展示称呼，供替代菜标签使用。"""
+    names: dict[str, str] = {}
+    for hid, info in (sources or {}).get("members", {}).items():
+        if isinstance(info, dict) and info.get("name"):
+            names[str(hid)] = info["name"]
+            if info.get("id") is not None:
+                names[str(info["id"])] = info["name"]
+    for member in (current or {}).get("members", ()) if isinstance(current, dict) else ():
+        if isinstance(member, dict) and member.get("id") is not None and member.get("name"):
+            names[str(member["id"])] = member["name"]
+    return names
+
+
+def project_alternative_fields(dish: dict, visible_names_by_file_id: dict[str, str], names_map: dict[str, str]) -> dict:
+    """仅对存在 alternative_for 的替代菜补充目标成员姓名与被替换菜名。"""
+    alt_for = dish.get("alternative_for")
+    if not alt_for:
+        return {}
+    alt_ids = [str(mid) for mid in alt_for]
+    alt_names = [names_map.get(mid, "家庭成员") for mid in alt_ids]
+    rep_fid = dish.get("replaces_file_id")
+    return {
+        "alternative_for": alt_ids,
+        "alternative_for_names": alt_names,
+        "replaces_file_id": rep_fid,
+        "replaces_recipe_name": visible_names_by_file_id.get(str(rep_fid)) if rep_fid else None,
+    }
+
+
+def project_preview(row, tier, sources, *, current=None, displays=None, search_excluded_ids=()):
+    """返回完整每日原谱、食材、个人替代菜标注、采购缺口和部分小计。"""
     entries = row.progress.get("tiers", {}).get(tier, [])
     if [entry["day"]["day_no"] for entry in entries] != list(range(1, row.policy.get("day_count", 21) + 1)):
         raise HealthVisionError("exclusive_preview_unavailable", "计划预览尚未就绪，请返回计划页", 404)
+    names_map = member_name_lookup(sources, current)
+    projected_days = []
+    for entry in entries:
+        day_meals = []
+        preserved_meals = entry.get("roster_preserved_meals", [])
+        for meal in entry["meals"]:
+            m_displays = None if meal["meal_type"] in preserved_meals else displays
+            m_excluded = () if meal["meal_type"] in preserved_meals else search_excluded_ids
+            visible_by_fid = {}
+            projected_items = []
+            for dish in meal["dishes"]:
+                item = _project_preview_dish(meal["meal_type"], dish, m_displays, m_excluded)
+                visible_by_fid[str(dish["file_id"])] = item["recipe_name"]
+                projected_items.append((dish, item))
+            for dish, item in projected_items:
+                day_meals.append(
+                    {
+                        **item,
+                        "roster_preserved": meal["meal_type"] in preserved_meals,
+                        **project_alternative_fields(dish, visible_by_fid, names_map),
+                    }
+                )
+        projected_days.append(
+            {
+                "day_no": entry["day"]["day_no"],
+                "plan_date": entry["day"]["plan_date"],
+                "procurement": entry["procurement"],
+                "meals": day_meals,
+            }
+        )
     return {
         "group_id": row.id,
         "tier_code": tier,
@@ -329,29 +412,7 @@ def project_preview(row, tier, sources, *, current=None):
         "pricing": project_reference_pricing(row, entries, sources, current=current),
         "tier_cost_status": "unverified",
         "members": [{"display_alias": member["name"]} for member in sources["members"].values()],
-        "days": [
-            {
-                "day_no": entry["day"]["day_no"],
-                "plan_date": entry["day"]["plan_date"],
-                "procurement": entry["procurement"],
-                "meals": [
-                    {
-                        "id": meal["meal_type"] + ":" + dish["file_id"],
-                        "meal_type": meal["meal_type"],
-                        "recipe_name": dish["name"],
-                        "ingredients": dish["ingredients"],
-                        "steps": dish["steps"],
-                        "source": dish["source"],
-                        "portion_note": dish.get("portion_note"),
-                        "roster_preserved": meal["meal_type"] in entry.get("roster_preserved_meals", []),
-                        "recipe_snapshot": {key: dish.get(key) for key in ("image_url", "cooking_minutes", "source")},
-                    }
-                    for meal in entry["meals"]
-                    for dish in meal["dishes"]
-                ],
-            }
-            for entry in entries
-        ],
+        "days": projected_days,
     }
 
 
@@ -367,6 +428,32 @@ def project_reference_pricing(row, entries, sources, *, current=None, include_ga
         restrictions=restrictions,
         include_gaps=include_gaps,
     )
+
+
+def _project_preview_dish(meal_type, dish, displays, search_excluded_ids):
+    """仅替换展示字段，保留菜谱身份、来源和采购依据。"""
+    display = displays.get(translation_key(dish)) if displays else None
+    visible = display or dish
+    recipe = {
+        "id": meal_type + ":" + dish["file_id"],
+        "meal_type": meal_type,
+        "recipe_name": visible["name"],
+        "ingredients": visible["ingredients"],
+        "steps": visible["steps"],
+        "source": dish["source"],
+        "portion_note": dish.get("portion_note"),
+        "recipe_snapshot": {key: dish.get(key) for key in ("image_url", "cooking_minutes", "source")},
+    }
+    if display is None and dish["file_id"] in search_excluded_ids:
+        recipe.update(
+            recipe_name="菜谱暂不可展示",
+            ingredients=[],
+            steps=[],
+            portion_note=None,
+            recipe_snapshot={},
+            translation_status="unavailable",
+        )
+    return recipe
 
 
 def export_payload(row, tier):

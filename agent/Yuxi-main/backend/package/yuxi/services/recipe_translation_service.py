@@ -107,6 +107,37 @@ async def cached_chinese_display(session, dish):
         return None
 
 
+async def cached_chinese_displays(session, dishes):
+    """批量只读复用同源中文译文；目录菜谱或无有效译文保持空缺。"""
+    from sqlalchemy import select
+    from yuxi.services.reference_catalog_recipe import CATALOG_PREFIX
+    from yuxi.storage.postgres.models_health import HealthRecipeTranslation
+
+    by_key = {}
+    for dish in dishes or ():
+        fid = str(dish.get("file_id") or "")
+        if not dish.get("source") or fid.startswith(CATALOG_PREFIX):
+            continue
+        by_key.setdefault(translation_key(dish), dish)
+    if not by_key:
+        return {}
+    records = (
+        await session.scalars(
+            select(HealthRecipeTranslation).where(HealthRecipeTranslation.id.in_(list(by_key)))
+        )
+    ).all()
+    displays = {}
+    for record in records:
+        dish = by_key.get(record.id)
+        if dish is None or record.source != dish["source"]:
+            continue
+        try:
+            displays[record.id] = checked_chinese_display(dish, record.display)
+        except (HealthVisionError, ValidationError):
+            continue
+    return displays
+
+
 def quote_pairs(dish):
     """保持食材、步骤及可选说明的原始顺序。"""
     for field in QUOTE_FIELDS:

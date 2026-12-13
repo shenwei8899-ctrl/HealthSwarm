@@ -125,4 +125,10 @@ async def archive_with_images(session, rows):
             )
         except TimeoutError:
             logger.warning("Archive image lookup timed out: image_count={}", len(pending))
+    from yuxi.services.reference_catalog_recipe import catalog_cover_display
+
+    for plan in plans:
+        for meal in plan["meals"]:
+            for dish in meal.get("dishes", []):
+                dish.update(catalog_cover_display(dish))
     return plans
