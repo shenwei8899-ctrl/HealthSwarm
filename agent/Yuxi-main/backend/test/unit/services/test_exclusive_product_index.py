@@ -142,4 +142,4 @@ async def test_three_tier_task_reuses_index_and_rebuilds_on_resume(monkeypatch):
     assert builds[0] is not builds[1]
     assert row.progress["tiers"]["economy"][0] == first
     assert all(len(row.progress["tiers"][tier]) == 7 for tier in tasks.TIERS)
-    assert len(progress) == 21
+    assert [step[0] for step in progress] == [30.0, 60.0, 90.0]

@@ -110,12 +110,19 @@ def test_history_cannot_invent_menu_from_different_accounts():
     )
 
 
-def test_same_household_cannot_reuse_complete_menu_after_alternating_day():
+def test_same_household_can_reuse_menu_after_alternating_day_within_week_cap():
+    """同家庭放宽为邻日不重+7天单菜上限（午晚<=2、早餐<=3），隔3天复配不再按14天整套拦截。"""
     history = [("a", "2026-11-08", meals(["rice", "fish", "greens"]))]
     selection = {"family_id": "a", "plan_date": "2026-11-11"}
     validate_variety(history, selection, meals(["rice", "beef", "greens"]))
-    with pytest.raises(HealthVisionError, match="reference_menu_repeated"):
-        validate_variety(history, selection, meals(["greens", "rice", "fish"]))
+    validate_variety(history, selection, meals(["greens", "rice", "fish"]))
+    # 但若同家庭 7 天内午晚餐已出现 2 次，第 3 次必须被拦截
+    twice_history = [
+        ("a", "2026-11-06", meals(["oat", "fish", "soup"])),
+        ("a", "2026-11-08", meals(["egg", "fish", "greens"])),
+    ]
+    with pytest.raises(HealthVisionError, match="reference_recipe_repeated"):
+        validate_variety(twice_history, selection, meals(["milk", "fish", "tofu"]))
 
 
 def test_content_and_catalog_change_invalidate_cached_results():

@@ -10517,14 +10517,14 @@
   {
     "recipe_id": "kb-file_073246c8d77946aabdbdbe2ca83f5443",
     "name": "清甜红薯糖水",
-    "content_hash": "pending_pg_sync",
+    "content_hash": "020065a3411accf1ea0f0c7546af5fdc2348c906fc85a6577d91655780ee489a",
     "is_meal_dish": false,
     "non_meal_category": "dessert_sweet",
     "is_herbal_therapy": false,
     "meal_slots": [],
     "dish_role": "non_meal",
     "heaviness": "medium",
-    "prep_time_band": "normal",
+    "prep_time_band": "quick",
     "cuisine_tags": [
       "家常菜"
     ],
@@ -10544,7 +10544,7 @@
   {
     "recipe_id": "kb-file_1011138d76504e88b04bd11229ad5471",
     "name": "腌黄瓜土豆米饭汤",
-    "content_hash": "pending_pg_sync",
+    "content_hash": "2612e1a9b428ab47d67efd3fc2abe66131883ca02d0ac7b8bf16591f128bbba2",
     "is_meal_dish": true,
     "non_meal_category": null,
     "is_herbal_therapy": false,
@@ -10564,7 +10564,8 @@
     "cooking_methods": [],
     "main_ingredients": [
       "土豆",
-      "黄瓜"
+      "黄瓜",
+      "胡萝卜"
     ],
     "is_high_sugar": false,
     "is_high_sodium": true,
@@ -10575,7 +10576,7 @@
   {
     "recipe_id": "kb-file_1c21919ff2794748b79ba7bc2a3870fd",
     "name": "火腿禽胸肉番茄酱",
-    "content_hash": "pending_pg_sync",
+    "content_hash": "d5751a7e1071dbb201d44827d13b7b06c00aa1c1fc9a5159901082975457dbe6",
     "is_meal_dish": true,
     "non_meal_category": null,
     "is_herbal_therapy": false,
@@ -10595,7 +10596,8 @@
     "cooking_methods": [],
     "main_ingredients": [
       "猪肉",
-      "番茄"
+      "番茄",
+      "黄瓜"
     ],
     "is_high_sugar": false,
     "is_high_sodium": true,
@@ -10606,7 +10608,7 @@
   {
     "recipe_id": "kb-file_28e5af9ef9544740a7125a2a61ee75d5",
     "name": "胡麻油黑耳松坂肉",
-    "content_hash": "pending_pg_sync",
+    "content_hash": "21db654194ff69d778fa5c03c05e09b3dcc9819a500eeabcd6fd9abce25975bc",
     "is_meal_dish": true,
     "non_meal_category": null,
     "is_herbal_therapy": false,
@@ -10616,7 +10618,7 @@
     ],
     "dish_role": "protein_main",
     "heaviness": "medium",
-    "prep_time_band": "normal",
+    "prep_time_band": "quick",
     "cuisine_tags": [
       "家常菜"
     ],
@@ -10625,7 +10627,9 @@
     ],
     "cooking_methods": [],
     "main_ingredients": [
-      "猪肉"
+      "猪肉",
+      "木耳",
+      "山药"
     ],
     "is_high_sugar": false,
     "is_high_sodium": false,
@@ -10636,7 +10640,7 @@
   {
     "recipe_id": "kb-file_53a2f650e55d4c6586c8ef5681577290",
     "name": "炖爌肉",
-    "content_hash": "pending_pg_sync",
+    "content_hash": "f6292694cf564bb1819c235a4ac482e1f3d8ef5bc8d59191b6d50cfa2a322964",
     "is_meal_dish": true,
     "non_meal_category": null,
     "is_herbal_therapy": false,
@@ -10656,27 +10660,30 @@
     "cooking_methods": [
       "炖"
     ],
-    "main_ingredients": [],
+    "main_ingredients": [
+      "猪肉"
+    ],
     "is_high_sugar": false,
-    "is_high_sodium": false,
+    "is_high_sodium": true,
     "is_high_purine": false,
-    "is_spicy": false,
+    "is_spicy": true,
     "profile_version": 1
   },
   {
     "recipe_id": "kb-file_5a5301c434c149e58ed0e5b2fad38f89",
     "name": "波兰花菜配面包屑",
-    "content_hash": "pending_pg_sync",
+    "content_hash": "9aa2f2597062aa2c85383107fb076bb0d87f9046bfd4d7dd8d999fac5f2c5052",
     "is_meal_dish": true,
     "non_meal_category": null,
     "is_herbal_therapy": false,
     "meal_slots": [
+      "breakfast",
       "lunch",
       "dinner"
     ],
-    "dish_role": "staple_light",
+    "dish_role": "vegetable",
     "heaviness": "light",
-    "prep_time_band": "normal",
+    "prep_time_band": "quick",
     "cuisine_tags": [
       "家常菜"
     ],
@@ -10685,7 +10692,8 @@
     ],
     "cooking_methods": [],
     "main_ingredients": [
-      "花菜"
+      "花菜",
+      "萝卜"
     ],
     "is_high_sugar": false,
     "is_high_sodium": false,
@@ -10696,7 +10704,7 @@
   {
     "recipe_id": "kb-file_67585b9f5fec4808b2f36e5b0df306ee",
     "name": "排骨炖菜头",
-    "content_hash": "pending_pg_sync",
+    "content_hash": "c1ee843a2b102ff47be14b0104b206c787fa2fd7ed30c2da20d5bdf658489639",
     "is_meal_dish": true,
     "non_meal_category": null,
     "is_herbal_therapy": false,
@@ -10705,7 +10713,7 @@
       "dinner"
     ],
     "dish_role": "protein_main",
-    "heaviness": "medium",
+    "heaviness": "heavy",
     "prep_time_band": "slow",
     "cuisine_tags": [
       "家常菜"
@@ -10729,7 +10737,7 @@
   {
     "recipe_id": "kb-file_9c137838236844f0a0f2dfba2942baa6",
     "name": "蒲烧鲷鱼腹红藜饭",
-    "content_hash": "pending_pg_sync",
+    "content_hash": "fab5e38f0d3e90dd2d3407a152eea1b76e98e28a5f69a68ea25a0ed8e9bf4870",
     "is_meal_dish": true,
     "non_meal_category": null,
     "is_herbal_therapy": false,
@@ -10748,9 +10756,10 @@
     ],
     "cooking_methods": [],
     "main_ingredients": [
-      "鱼"
+      "鱼",
+      "黄瓜"
     ],
-    "is_high_sugar": false,
+    "is_high_sugar": true,
     "is_high_sodium": false,
     "is_high_purine": false,
     "is_spicy": false,
@@ -10759,7 +10768,7 @@
   {
     "recipe_id": "kb-file_add5de633f5c4b4097a23dfbea248098",
     "name": "猕猴桃菠菜特调",
-    "content_hash": "pending_pg_sync",
+    "content_hash": "1814a9316ec4e0f13522423fe2d57ce7c2d9792260f564fc82c0bbb0cc5f6581",
     "is_meal_dish": false,
     "non_meal_category": "tea_drink",
     "is_herbal_therapy": false,
@@ -10777,7 +10786,7 @@
     "main_ingredients": [
       "菠菜"
     ],
-    "is_high_sugar": false,
+    "is_high_sugar": true,
     "is_high_sodium": false,
     "is_high_purine": false,
     "is_spicy": false,
@@ -10786,7 +10795,7 @@
   {
     "recipe_id": "kb-file_bd9c7b62580144a08142eb447bf17736",
     "name": "酸菜炖猪肚",
-    "content_hash": "pending_pg_sync",
+    "content_hash": "0ebf608b910e4e8a521a060c4cac00d484d89e9e81f212bcb674df1bfa48bef3",
     "is_meal_dish": true,
     "non_meal_category": null,
     "is_herbal_therapy": false,
@@ -10796,7 +10805,7 @@
     ],
     "dish_role": "protein_main",
     "heaviness": "medium",
-    "prep_time_band": "slow",
+    "prep_time_band": "normal",
     "cuisine_tags": [
       "家常菜"
     ],
@@ -10818,7 +10827,7 @@
   {
     "recipe_id": "kb-file_c24326fa68d84096a2c7da036d78a8f8",
     "name": "香蕉紫茄佐菠萝酱沙拉",
-    "content_hash": "pending_pg_sync",
+    "content_hash": "d35c9f0e855f5dd2bc3d1ff97c9d9bba5a1286193e5583dc8d6d1c26a9f786ea",
     "is_meal_dish": true,
     "non_meal_category": null,
     "is_herbal_therapy": false,
@@ -10838,7 +10847,9 @@
     ],
     "cooking_methods": [],
     "main_ingredients": [
-      "茄子"
+      "茄子",
+      "番茄",
+      "花菜"
     ],
     "is_high_sugar": false,
     "is_high_sodium": false,
@@ -10849,14 +10860,14 @@
   {
     "recipe_id": "kb-file_ca87ab07a52e48d1b5864fe708c4cfa3",
     "name": "炸干辣椒",
-    "content_hash": "pending_pg_sync",
+    "content_hash": "2369fc2b8d3eca2f8fd7e1cef0312f5f74de81cfc7113809269d754036ab7012",
     "is_meal_dish": false,
     "non_meal_category": "seasoning",
     "is_herbal_therapy": false,
     "meal_slots": [],
     "dish_role": "non_meal",
     "heaviness": "heavy",
-    "prep_time_band": "normal",
+    "prep_time_band": "slow",
     "cuisine_tags": [
       "家常菜"
     ],
@@ -10870,13 +10881,13 @@
     "is_high_sugar": false,
     "is_high_sodium": false,
     "is_high_purine": false,
-    "is_spicy": false,
+    "is_spicy": true,
     "profile_version": 1
   },
   {
     "recipe_id": "kb-file_cd6f955a4d604ea0b7bbbe21a042eb77",
     "name": "麻薏杏鲍菇地瓜汤",
-    "content_hash": "pending_pg_sync",
+    "content_hash": "3991fd4f7f82b43c165f16cee5909add487d859766a32104f75bef6a2e472262",
     "is_meal_dish": true,
     "non_meal_category": null,
     "is_herbal_therapy": false,
@@ -10886,7 +10897,7 @@
     ],
     "dish_role": "soup",
     "heaviness": "light",
-    "prep_time_band": "normal",
+    "prep_time_band": "quick",
     "cuisine_tags": [
       "家常菜"
     ],
@@ -10907,7 +10918,7 @@
   {
     "recipe_id": "kb-file_eadecd86f7c24aa2b31babaefa0dcc1b",
     "name": "高汤炖笋干",
-    "content_hash": "pending_pg_sync",
+    "content_hash": "58578d7a5ab73dc9403d63105a93b1dfd8dae0e4cf459cb1b2467b1c00c37578",
     "is_meal_dish": true,
     "non_meal_category": null,
     "is_herbal_therapy": false,
@@ -10939,7 +10950,7 @@
   {
     "recipe_id": "kb-file_fea482aa3b8f482385983bf109794f89",
     "name": "肉片花菜",
-    "content_hash": "pending_pg_sync",
+    "content_hash": "e3fd374c1ee0eb96793cfde1164567da1a84255e015c589f48d1d04f93bd3a32",
     "is_meal_dish": true,
     "non_meal_category": null,
     "is_herbal_therapy": false,

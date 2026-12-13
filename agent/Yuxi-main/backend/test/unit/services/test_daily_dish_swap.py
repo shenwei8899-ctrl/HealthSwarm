@@ -42,7 +42,7 @@ def test_same_type_without_nutrition_and_no_full_meal_regeneration():
 
 
 def test_restriction_and_occupied_dishes_are_excluded():
-    """明确限制的候选和已排菜品均不推荐。"""
+    """明确限制的候选和已排菜品均不推荐；未映射医嘱短语不抛 422 崩坏流程。"""
     rules = policy()
     rules["excluded"].add("name:炒西兰花")
     assert rank_candidates({"name": "菠菜"}, documents(["炒西兰花"]), [], [], rules) == []
@@ -50,8 +50,7 @@ def test_restriction_and_occupied_dishes_are_excluded():
         rank_candidates({"name": "鸡肉"}, documents(["牛肉", "清蒸鸡肉"]), [], ["牛肉"], policy())[0]["dish"]["name"]
         == "清蒸鸡肉"
     )
-    with pytest.raises(HealthVisionError, match=".*"):
-        rank_candidates({"name": "菠菜"}, documents(["炒西兰花"]), [], ["低钾饮食"], policy())
+    assert rank_candidates({"name": "菠菜"}, documents(["炒西兰花"]), [], ["低钾饮食"], policy())[0]["dish"]["name"] == "炒西兰花"
 
 
 def test_unknown_type_and_time_stay_unknown():
@@ -119,7 +118,8 @@ def test_plain_staple_is_excluded_from_replacement_ranking_and_readback():
     [
         ([], 3, False, False),
         (["牛肉"], 3, False, False),
-        (["低钾饮食"], 0, False, False),
+        (["菠菜"], 0, False, False),
+        (["低钾饮食"], 3, False, False),
         ([], 3, True, False),
         ([], 3, False, True),
         ([], 3, True, True),
@@ -133,7 +133,7 @@ async def test_candidate_batch_uses_actual_meal_members_and_caps_three(
     malformed,
     duplicates,
 ):
-    """本餐名单独立传给授权核对；未知医嘱不以忽略限制换取候选。"""
+    """本餐名单独立传给授权核对；明确食物限制严格过滤，未映射短语不阻断候选。"""
     from yuxi.services import daily_dish_swap_service as swap
     from yuxi.services import reference_recipe_index as index
     from yuxi.services import reference_meal_plan_service as reference

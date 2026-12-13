@@ -234,7 +234,7 @@ _SOUP_NAME_RE = re.compile(r"(?:汤|(?<!蛋)羹|煲)$")
 _SOUP_EXCLUDE_RE = re.compile(r"汤面|汤粉|汤包|汤圆|汤饺|鸡蛋羹|蒸蛋羹|豆腐脑|高汤炖")
 _SALAD_NAME_RE = re.compile(r"凉拌|沙拉|沙律|拍黄瓜|拌黄瓜|拌三丝|拌木耳|手撕|口水|白切|白斩|凉粉|凉面|凉皮|皮蛋豆腐|小葱拌豆腐|炝拌|拌")
 _STAPLE_LIGHT_RE = re.compile(
-    r"粥|稀饭|燕麦|麦片|吐司|三明治|面包|馒头|花卷|包子|菜包|肉包|菜肉包|鲜肉包|鸡包|小笼包|生煎|汤包|灌汤包|"
+    r"粥|稀饭|燕麦|麦片|吐司|三明治|面包(?!屑)|馒头|花卷|包子|菜包|肉包|菜肉包|鲜肉包|鸡包|小笼包|生煎|汤包|灌汤包|"
     r"蒸饺|水饺|煎饺|饺子|锅贴|米饺|馄饨|云吞|抄手|扁食|扁肉|肉燕|烧麦|烧卖|肠粉|虾饺|萝卜糕|发糕|窝窝头|"
     r"粘豆包|贴饼子|油塔子|揪片子|曲曲|烤包子|糊塌子|鸡蛋灌饼|灌饼|韭菜盒子|饭包|烧饵块|稀豆粉|"
     r"^(?:烤|蒸|煮)?(?:红薯|紫薯|甜玉米|玉米)$|玉米饼|鸡蛋饼|蛋饼|葱油饼|煎饼|手抓饼|"
@@ -789,7 +789,11 @@ def render_migration_sql(profiles: list[dict]) -> str:
     return "\n".join(lines)
 
 
-def load_local_recipes(source_linked: Path, active_catalog: Path) -> list[dict]:
+def load_local_recipes(
+    source_linked: Path,
+    active_catalog: Path,
+    extra_recipes_json: Path | None = None,
+) -> list[dict]:
     src = json.loads(source_linked.read_text(encoding="utf-8"))
     by_id: dict[str, dict] = {}
     for r in src:
@@ -821,6 +825,32 @@ def load_local_recipes(source_linked: Path, active_catalog: Path) -> list[dict]:
                     "meal_types": [],
                     "document_group": "kb_webp",
                 }
+    if extra_recipes_json and extra_recipes_json.exists():
+        extra_rows = json.loads(extra_recipes_json.read_text(encoding="utf-8"))
+        for r in extra_rows:
+            rid = r.get("id")
+            if not rid:
+                continue
+            existing = by_id.get(rid)
+            if existing is None:
+                by_id[rid] = {
+                    "id": rid,
+                    "name": r.get("name") or "",
+                    "ingredients": list(r.get("ingredients") or []),
+                    "steps": list(r.get("steps") or []),
+                    "methods": [],
+                    "flavors": [],
+                    "cuisine": "generic",
+                    "meal_types": [],
+                    "document_group": "kb_webp" if rid.startswith("kb-file_") else "",
+                }
+            else:
+                if r.get("name"):
+                    existing["name"] = r["name"]
+                if r.get("ingredients") and not existing["ingredients"]:
+                    existing["ingredients"] = list(r["ingredients"])
+                if r.get("steps") and not existing["steps"]:
+                    existing["steps"] = list(r["steps"])
     return [by_id[k] for k in sorted(by_id)]
 
 
@@ -828,11 +858,12 @@ def main():
     parser = argparse.ArgumentParser(description="生成 1,020 道参考菜谱画像种子与 SQL 迁移文件")
     parser.add_argument("--source-linked", required=True, type=Path)
     parser.add_argument("--active-catalog", required=True, type=Path)
+    parser.add_argument("--extra-recipes-json", required=False, type=Path, default=None)
     parser.add_argument("--out-json", required=True, type=Path)
     parser.add_argument("--out-sql", required=True, type=Path)
     args = parser.parse_args()
 
-    recipes = load_local_recipes(args.source_linked, args.active_catalog)
+    recipes = load_local_recipes(args.source_linked, args.active_catalog, args.extra_recipes_json)
     profiles = [build_profile_for_recipe(r) for r in recipes]
 
     args.out_json.parent.mkdir(parents=True, exist_ok=True)
