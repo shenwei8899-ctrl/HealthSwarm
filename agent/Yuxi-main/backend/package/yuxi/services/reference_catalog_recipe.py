@@ -7,9 +7,15 @@ import os
 from functools import lru_cache
 from pathlib import Path
 
-from yuxi.repositories.reference_recipe_catalog_repository import catalog_recipe_row, catalog_recipe_rows
+from yuxi.repositories.reference_recipe_catalog_repository import (
+    catalog_recipe_fingerprint,
+    catalog_recipe_row,
+    catalog_recipe_rows,
+    catalog_recipe_rows_by_ids,
+)
 from yuxi.services.health_nutrition_service import input_fingerprint
 from yuxi.services.health_vision_types import HealthVisionError
+from yuxi.services.reference_meal_profile_engine import profile_from_db_row, resolve_recipe_profile
 from yuxi.services.reference_recipe_matching import parse_reference_recipe
 
 CATALOG_SOURCE = "recipe_catalog"
@@ -40,6 +46,59 @@ async def catalog_search_rows(session):
         ]
 
     return await asyncio.to_thread(prepare)
+
+
+async def catalog_search_rows_and_profiles(session):
+    """一次查询同时返回排行器输入行与 file_id -> recipe_profile 映射。"""
+    rows = await catalog_recipe_rows(session)
+    if not rows:
+        raise HealthVisionError("reference_catalog_unavailable", "菜谱数据库还没有导入菜谱", 503)
+
+    def prepare():
+        result_rows = []
+        profiles = {}
+        for row in rows:
+            doc = _catalog_document(row)
+            if doc is None:
+                continue
+            result_rows.append(
+                (doc["file_id"], doc["kb_id"], doc["filename"], doc["file_hash"], doc["chunk_id"], doc["content"])
+            )
+            if doc.get("profile") is not None:
+                profiles[doc["file_id"]] = doc["profile"]
+        return result_rows, profiles
+
+    return await asyncio.to_thread(prepare)
+
+
+async def catalog_documents_by_ids(session, recipe_ids):
+    """按 recipe_id 列表批量读取并验证目录菜谱，返回 {(file_id, chunk_id): doc}。"""
+    rows = await catalog_recipe_rows_by_ids(session, recipe_ids)
+    result = {}
+    for row in rows:
+        doc = _catalog_document(row)
+        if doc is not None:
+            result[(doc["file_id"], doc["chunk_id"])] = doc
+    return result
+
+
+def catalog_profiles_for_documents(documents_or_dishes) -> dict[str, dict]:
+    """从已读取目录文档或菜品列表提取 file_id -> profile 映射（无库行时回退随包画像种子）。"""
+    profiles = {}
+    for item in documents_or_dishes or ():
+        if not isinstance(item, dict):
+            continue
+        fid = str(item.get("file_id") or (item.get("source") or {}).get("file_id") or "")
+        if not fid.startswith(CATALOG_PREFIX):
+            continue
+        if item.get("profile"):
+            profiles[fid] = item["profile"]
+            continue
+        rid = item.get("recipe_id") or fid.removeprefix(CATALOG_PREFIX)
+        prof = resolve_recipe_profile(rid)
+        if prof is not None:
+            profiles[fid] = prof
+    return profiles
 
 
 async def read_catalog_document(session, file_id, chunk_id):
@@ -167,6 +226,7 @@ def _catalog_document(row):
     if cover and row["image_mime"] == "image/webp":
         cover["mime"] = "image/webp"
     filename = f"{name}.md"
+    profile = profile_from_db_row(row)
     return {
         "scope": "reference_recipe",
         "file_id": CATALOG_PREFIX + recipe_id,
@@ -178,4 +238,5 @@ def _catalog_document(row):
         "chunks_hash": input_fingerprint([(CATALOG_SOURCE, content)]),
         "content": content,
         "catalog_cover": cover,
+        "profile": profile,
     }

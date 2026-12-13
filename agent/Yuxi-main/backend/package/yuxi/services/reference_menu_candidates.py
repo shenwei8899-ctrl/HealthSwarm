@@ -26,8 +26,13 @@ def reference_menu_options(
     actor_uid,
     *,
     policy_version=REFERENCE_MEAL_POLICY_VERSION,
+    ranked_by_meal=None,
+    profiles=None,
+    member_rules=None,
 ):
-    """返回符合本次道数及去重要求的组合，或具体餐次缺口。"""
+    """返回符合本次道数、画像餐桌骨架及去重要求的组合，或具体餐次缺口。"""
+    from yuxi.services.reference_meal_profile_engine import build_meal_combinations_with_profiles
+
     pool = [item for item in balanced_candidates(ranked, limit=sum(map(len, ranked))) if not item["seasoning_only"]]
     targets = reference_meal_targets(selection, policy_version=policy_version)
     by_meal = {}
@@ -51,6 +56,36 @@ def reference_menu_options(
                         "reason": "food_groups" if missing else "combination",
                     }
                 )
+        elif ranked_by_meal and profiles:
+            meal_batches = ranked_by_meal.get(meal) or []
+            meal_pool_raw = [
+                item
+                for item in balanced_candidates(meal_batches, limit=sum(map(len, meal_batches)))
+                if not item["seasoning_only"]
+            ]
+            meal_distinct = {}
+            for item in meal_pool_raw:
+                name_key = next((key for key in dish_keys(item) if key.startswith("name:")), item["file_id"])
+                meal_distinct.setdefault(name_key, item)
+            meal_candidates = list(meal_distinct.values())
+            count = target["shared_min"]
+            choices = build_meal_combinations_with_profiles(
+                meal_candidates,
+                meal,
+                count,
+                profiles,
+                member_rules,
+                limit=_MEAL_OPTIONS,
+                budget=_COMBINATION_BUDGET,
+            )
+            if not choices:
+                gaps.append(
+                    {
+                        "meal_type": meal,
+                        "reason": "dish_count" if len(meal_candidates) < count else "combination",
+                        "missing_count": max(0, count - len(meal_candidates)),
+                    }
+                )
         else:
             count = target["shared_min"]
             if count not in choices_by_count:
@@ -61,10 +96,23 @@ def reference_menu_options(
         by_meal[meal] = choices
 
     menus = []
+    chosen_sets = []
     if not gaps:
         products = list(islice(product(*by_meal.values()), _COMBINATION_BUDGET))
-        products.sort(key=lambda picked: -len({dish["file_id"] for meal in picked for dish in meal}))
+        if ranked_by_meal and profiles:
+            # 优先全天跨餐零重复菜品，并保持原餐次骨架排序靠前
+            products.sort(
+                key=lambda picked: (
+                    len({dish["file_id"] for meal in picked for dish in meal})
+                    != sum(len(meal) for meal in picked),
+                )
+            )
+        else:
+            products.sort(key=lambda picked: -len({dish["file_id"] for meal in picked for dish in meal}))
         for picked in products:
+            all_ids = [dish["file_id"] for meal in picked for dish in meal]
+            if ranked_by_meal and profiles and len(set(all_ids)) != len(all_ids):
+                continue
             meals = [{"meal_type": meal, "dishes": list(dishes)} for meal, dishes in zip(by_meal, picked, strict=True)]
             try:
                 validate_variety(history, selection, meals, current_menus=current_menus, actor_uid=actor_uid)
@@ -72,20 +120,50 @@ def reference_menu_options(
                 if error.code not in {"reference_recipe_repeated", "reference_menu_repeated"}:
                     raise
                 continue
+            id_set = frozenset(all_ids)
+            # 在 3 套备选间尽量拉开差异度（仅在画像分池模式生效，避免仅换 1 道配菜的近克隆）
+            if ranked_by_meal and profiles and menus and len(all_ids) >= 3 and any(len(id_set - prev) < 2 for prev in chosen_sets):
+                continue
             menus.append(meals)
+            chosen_sets.append(id_set)
             if len(menus) == _MENU_OPTIONS:
                 break
+        # 若严格差异度下凑不足 1 套，放宽差异度补足至 3 套
+        if not menus and ranked_by_meal and profiles:
+            for picked in products:
+                all_ids = [dish["file_id"] for meal in picked for dish in meal]
+                if len(set(all_ids)) != len(all_ids):
+                    continue
+                meals = [{"meal_type": meal, "dishes": list(dishes)} for meal, dishes in zip(by_meal, picked, strict=True)]
+                try:
+                    validate_variety(history, selection, meals, current_menus=current_menus, actor_uid=actor_uid)
+                except HealthVisionError as error:
+                    if error.code not in {"reference_recipe_repeated", "reference_menu_repeated"}:
+                        raise
+                    continue
+                menus.append(meals)
+                if len(menus) == _MENU_OPTIONS:
+                    break
         if not menus:
             gaps = [{"meal_type": meal, "missing_groups": [], "reason": "variety"} for meal in targets]
     ids = {dish["file_id"] for menu in menus for meal in menu for dish in meal["dishes"]}
+    items_by_id = {}
+    for item in pool:
+        items_by_id.setdefault(item["file_id"], item)
+    if ranked_by_meal:
+        for batches in ranked_by_meal.values():
+            for batch in batches:
+                for item in batch:
+                    items_by_id.setdefault(item["file_id"], item)
+    dish_proj_keys = ("file_id", "chunk_id", "name", "food_groups", "dish_role", "heaviness", "cuisine_tags")
     return {
-        "items": [item for item in pool if item["file_id"] in ids],
+        "items": [items_by_id[fid] for fid in dict.fromkeys(ids) if fid in items_by_id],
         "menus": [
             [
                 {
                     "meal_type": meal["meal_type"],
                     "dishes": [
-                        {key: dish[key] for key in ("file_id", "chunk_id", "name", "food_groups")}
+                        {key: dish[key] for key in dish_proj_keys if key in dish}
                         for dish in meal["dishes"]
                     ],
                 }

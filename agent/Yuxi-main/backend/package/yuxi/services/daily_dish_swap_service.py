@@ -135,7 +135,7 @@ async def read_replacement(session, uid, family_id, origin):
     saved = origin["snapshot"]
     dish = copy.deepcopy(saved["dish"])
     doc = await recipe_document(session, dish["file_id"], dish["chunk_id"])
-    parsed = require_recipe_quotes(dish, doc)
+    parsed = require_recipe_quotes(dish, doc, meal_type=origin["meal_type"])
     if any(doc[k] != dish["source"][k] for k in ("kb_id", "file_hash", "chunks_hash")):
         raise HealthVisionError("dish_source_changed", "替换菜谱来源已变化，请重新核对餐单", 409)
     restrictions = saved["restrictions"]
@@ -202,7 +202,7 @@ async def plan_candidates(session, uid, family_id, plan, *, meal_type=None, dish
     if all(meal["meal_type"] in stale_meals for meal in selected_meals):
         return [{"meal_type": meal["meal_type"], "dishes": []} for meal in selected_meals]
 
-    documents, docs_by_kind = await _load_swap_documents(session)
+    documents, docs_by_kind, profiles_by_id = await _load_swap_documents(session)
     verified_documents = {}
     catalog = await current_product_catalog()
     products = catalog["items"]
@@ -228,7 +228,9 @@ async def plan_candidates(session, uid, family_id, plan, *, meal_type=None, dish
         policy = variety_context(
             await reference_history(session, context["selection"]), context["selection"], context["members"]
         )
-        policy["excluded"].update(occupied)
+        meal_excluded = set(policy.get("excluded_by_meal", {}).get(meal["meal_type"], policy["excluded"]))
+        meal_excluded.update(occupied)
+        policy["excluded"] = meal_excluded
         if not restrictions and not food_restrictions:
             safe_products = products
         else:
@@ -264,6 +266,7 @@ async def plan_candidates(session, uid, family_id, plan, *, meal_type=None, dish
         for original in meal["meal"]["dishes"]:
             if dish_key_filter and dish_key(original) != dish_key_filter:
                 continue
+            other_dishes = [d for d in meal["meal"]["dishes"] if dish_key(d) != dish_key(original)]
             candidates = []
             seen = set()
             anchor = original["origin"]
@@ -282,6 +285,9 @@ async def plan_candidates(session, uid, family_id, plan, *, meal_type=None, dish
                     food_restrictions=food_restrictions,
                     docs_by_kind=docs_by_kind,
                     available_products=available_products,
+                    meal_type=meal["meal_type"],
+                    other_dishes=other_dishes,
+                    profiles=profiles_by_id,
                 )
                 for candidate in ranked:
                     keys = dish_keys(candidate["dish"])
@@ -296,18 +302,25 @@ async def plan_candidates(session, uid, family_id, plan, *, meal_type=None, dish
                     if reference_restriction_conflict(doc["content"], restrictions):
                         continue
                     try:
-                        parsed = require_recipe_quotes(candidate["dish"], doc)
+                        parsed = require_recipe_quotes(candidate["dish"], doc, meal_type=meal["meal_type"])
                     except HealthVisionError as error:
                         if error.code != "swap_recipe_changed":
                             raise
                         continue
                     if coded_recipe_issue(doc["content"], parsed, food_restrictions):
                         continue
-                    from yuxi.services.reference_recipe_presentation import recipe_image_address
+                    if doc.get("recipe_id"):
+                        from yuxi.services.reference_catalog_recipe import catalog_cover_display, freeze_catalog_cover
 
-                    candidate["dish"].update(reference_recipe_media(doc["content"], candidate["dish"]["steps"], doc))
-                    if not candidate["dish"].get("image_url"):
-                        candidate["dish"].update(recipe_image_address(candidate["dish"]))
+                        candidate["dish"]["recipe_id"] = doc["recipe_id"]
+                        candidate["dish"].update(await freeze_catalog_cover(session, doc))
+                        candidate["dish"].update(catalog_cover_display(candidate["dish"]))
+                    else:
+                        from yuxi.services.reference_recipe_presentation import recipe_image_address
+
+                        candidate["dish"].update(reference_recipe_media(doc["content"], candidate["dish"]["steps"], doc))
+                        if not candidate["dish"].get("image_url"):
+                            candidate["dish"].update(recipe_image_address(candidate["dish"]))
                     candidate["snapshot"] = {
                         **candidate["snapshot"],
                         "dish": candidate["dish"],
@@ -338,24 +351,40 @@ async def plan_candidates(session, uid, family_id, plan, *, meal_type=None, dish
 
 
 async def _load_swap_documents(session):
-    """按公共菜谱指纹复用已解析和分组结果，避免每次拉取全量正文。"""
+    """按配置来源和公共菜谱指纹复用已解析与分组结果，避免每次拉取全量正文。"""
+    from yuxi.services.reference_catalog_recipe import (
+        catalog_recipe_fingerprint,
+        catalog_search_rows_and_profiles,
+        new_reference_uses_catalog,
+    )
     from yuxi.services.reference_recipe_index import reference_recipe_fingerprint, reference_recipe_rows
 
+    use_catalog = new_reference_uses_catalog()
     if session is not None:
-        fp = await reference_recipe_fingerprint(session)
+        fp = (
+            ("catalog", await catalog_recipe_fingerprint(session))
+            if use_catalog
+            else ("knowledge", await reference_recipe_fingerprint(session))
+        )
         cached = _SWAP_DOCS_BY_FP.get(fp)
         if cached is not None:
             return cached
-        rows = await reference_recipe_rows(session)
+        if use_catalog:
+            rows, profiles = await catalog_search_rows_and_profiles(session)
+        else:
+            rows, profiles = await reference_recipe_rows(session), {}
         documents = await asyncio.to_thread(prepared_swap_documents, tuple(tuple(row) for row in rows))
-        docs_by_kind = await asyncio.to_thread(group_swap_documents, documents)
+        docs_by_kind = await asyncio.to_thread(group_swap_documents, documents, profiles)
         _SWAP_DOCS_BY_FP.clear()
-        _SWAP_DOCS_BY_FP[fp] = (documents, docs_by_kind)
-        return documents, docs_by_kind
-    rows = await reference_recipe_rows(session)
+        _SWAP_DOCS_BY_FP[fp] = (documents, docs_by_kind, profiles)
+        return documents, docs_by_kind, profiles
+    if use_catalog:
+        rows, profiles = await catalog_search_rows_and_profiles(session)
+    else:
+        rows, profiles = await reference_recipe_rows(session), {}
     documents = await asyncio.to_thread(prepared_swap_documents, tuple(tuple(row) for row in rows))
-    docs_by_kind = await asyncio.to_thread(group_swap_documents, documents)
-    return documents, docs_by_kind
+    docs_by_kind = await asyncio.to_thread(group_swap_documents, documents, profiles)
+    return documents, docs_by_kind, profiles
 
 
 @lru_cache(maxsize=2)
@@ -366,22 +395,28 @@ def prepared_swap_documents(rows):
     return tuple(prepare_reference_documents(rows, include_recall=False))
 
 
-def group_swap_documents(documents):
-    """预先按菜品类型分组，排序时只遍历同类型参考菜谱。"""
+def group_swap_documents(documents, profiles=None):
+    """预先按菜品类型分组（目录模式同时保留画像角色分组），排序时只遍历同类参考菜谱。"""
     from yuxi.services.reference_meal_composition import is_plain_reference_staple
 
     grouped = {}
+    profiles = profiles or {}
     for document in documents:
         parsed = document["parsed"]
         if not parsed or parsed.review_sections:
             continue
-        if is_plain_reference_staple(parsed.name, parsed.ingredients):
+        fid = document["source"]["file_id"]
+        prof = profiles.get(fid)
+        if prof is not None:
+            if not prof.get("is_meal_dish", True) or prof.get("is_herbal_therapy", False):
+                continue
+            grouped.setdefault("role:" + prof["dish_role"], []).append(document)
+        elif is_plain_reference_staple(parsed.name, parsed.ingredients):
             continue
         kind = recipe_kind(parsed.name, parsed.ingredients)
-        if not kind:
-            continue
-        grouped.setdefault(kind, []).append(document)
-    return {kind: tuple(items) for kind, items in grouped.items()}
+        if kind:
+            grouped.setdefault(kind, []).append(document)
+    return {key: tuple(items) for key, items in grouped.items()}
 
 
 def _available_products_map(products):
@@ -403,6 +438,17 @@ def _available_products_map(products):
     return available
 
 
+_COMPATIBLE_SWAP_ROLES = {
+    "staple_light": ("staple_light",),
+    "staple_main": ("staple_main", "staple_light"),
+    "protein_light": ("protein_light",),
+    "protein_main": ("protein_main", "protein_light"),
+    "vegetable": ("vegetable", "cold_side"),
+    "cold_side": ("cold_side", "vegetable"),
+    "soup": ("soup",),
+}
+
+
 def rank_candidates(
     original,
     documents,
@@ -415,30 +461,86 @@ def rank_candidates(
     food_restrictions=(),
     docs_by_kind=None,
     available_products=None,
+    meal_type=None,
+    other_dishes=(),
+    profiles=None,
 ):
-    """只按菜品类型和现实准备条件排序，不读取热量或营养数据。"""
-    from yuxi.services.reference_meal_plan_service import reference_restriction_conflict, reference_product_group
-    from yuxi.services.reference_recipe_matching import ReferenceProductIndex, reference_ingredient_matches
-    from yuxi.services.reference_recipe_variety import dish_keys, candidate_priority
+    """按餐次合理性、菜品角色/类型和建档偏好排序，餐次与偏好优先于商城满覆盖。"""
+    from yuxi.services.reference_catalog_recipe import CATALOG_PREFIX, CATALOG_SOURCE
     from yuxi.services.reference_meal_composition import is_plain_reference_staple
+    from yuxi.services.reference_meal_plan_service import reference_product_group, reference_restriction_conflict
+    from yuxi.services.reference_meal_profile_engine import (
+        meal_dishes_collision_reason,
+        profile_allows_dish,
+        resolve_recipe_profile,
+    )
+    from yuxi.services.reference_recipe_matching import ReferenceProductIndex, reference_ingredient_matches
+    from yuxi.services.reference_recipe_variety import candidate_priority, dish_keys
+
+    profiles = profiles or {}
+    orig_fid = str(original.get("file_id") or (original.get("source") or {}).get("file_id") or "")
+    orig_profile = profiles.get(orig_fid)
+    if orig_profile is None and orig_fid.startswith(CATALOG_PREFIX):
+        orig_profile = resolve_recipe_profile(orig_fid.removeprefix(CATALOG_PREFIX))
 
     kind = recipe_kind(original["name"], original.get("ingredients", []))
-    if not kind:
+    target_roles = None
+    if orig_profile is not None and profiles:
+        target_roles = _COMPATIBLE_SWAP_ROLES.get(orig_profile["dish_role"], (orig_profile["dish_role"],))
+    elif not kind:
         return []
+
     product_index = product_index or ReferenceProductIndex(products)
     match_cache = {} if match_cache is None else match_cache
     available_products = _available_products_map(products) if available_products is None else available_products
-    candidate_docs = docs_by_kind.get(kind, ()) if docs_by_kind is not None else documents
+
+    if target_roles and docs_by_kind is not None:
+        candidate_docs = [doc for r in target_roles for doc in docs_by_kind.get("role:" + r, ())]
+        if not candidate_docs and kind:
+            candidate_docs = docs_by_kind.get(kind, ())
+    else:
+        candidate_docs = docs_by_kind.get(kind, ()) if (docs_by_kind is not None and kind) else documents
+
+    other_profiles = {}
+    for od in other_dishes or ():
+        ofid = str(od.get("file_id") or (od.get("source") or {}).get("file_id") or "")
+        if not ofid:
+            continue
+        oprof = profiles.get(ofid) or (
+            resolve_recipe_profile(ofid.removeprefix(CATALOG_PREFIX)) if ofid.startswith(CATALOG_PREFIX) else None
+        )
+        if oprof is not None:
+            other_profiles[ofid] = oprof
+
+    member_rules = policy.get("member_rules")
     ranked = []
     for document in candidate_docs:
         parsed = document["parsed"]
-        if docs_by_kind is None:
-            if not parsed or parsed.review_sections or recipe_kind(parsed.name, parsed.ingredients) != kind:
+        fid = document["source"]["file_id"]
+        prof = profiles.get(fid)
+        if not parsed or parsed.review_sections:
+            continue
+        if is_plain_reference_staple(parsed.name, parsed.ingredients, meal_type=meal_type):
+            continue
+        if prof is not None:
+            if not profile_allows_dish(prof, meal_type, member_rules):
                 continue
-            if is_plain_reference_staple(parsed.name, parsed.ingredients):
+            if target_roles and prof["dish_role"] not in target_roles:
                 continue
+            if other_dishes and other_profiles:
+                check_profiles = {**other_profiles, fid: prof}
+                if meal_dishes_collision_reason([*other_dishes, {"file_id": fid}], check_profiles):
+                    continue
+        elif docs_by_kind is None and kind and recipe_kind(parsed.name, parsed.ingredients) != kind:
+            continue
+
         dish = {
             **document["source"],
+            **(
+                {"recipe_id": fid.removeprefix(CATALOG_PREFIX)}
+                if document["source"].get("kb_id") == CATALOG_SOURCE
+                else {}
+            ),
             "name": parsed.name,
             "ingredients": list(parsed.ingredients),
             "steps": list(parsed.steps),
@@ -475,15 +577,29 @@ def rank_candidates(
                 }.get(match["status"], "no_match")
                 gaps.append({"ingredient": match["ingredient"], "reason": reason})
         coverage = sum(len(p["ingredient_refs"]) for p in mapped.values()) / max(len(matches), 1)
-        score = (
-            -coverage,
-            *(-v for v in candidate_priority(dish_keys(dish), document["content"], policy)),
-            minutes is None,
-            minutes or 0,
-            not bool(mapped),
-            cost,
-            str(dish["file_id"]),
-        )
+        priority = candidate_priority(dish_keys(dish), document["content"], policy, profile=prof, meal_type=meal_type)
+        if prof is not None:
+            role_exact = int(bool(orig_profile and prof["dish_role"] == orig_profile["dish_role"]))
+            score = (
+                -role_exact,
+                *(-v for v in priority),
+                -coverage,
+                minutes is None,
+                minutes or 0,
+                not bool(mapped),
+                cost,
+                str(dish["file_id"]),
+            )
+        else:
+            score = (
+                -coverage,
+                *(-v for v in priority),
+                minutes is None,
+                minutes or 0,
+                not bool(mapped),
+                cost,
+                str(dish["file_id"]),
+            )
         ranked.append(
             (score, {"dish": dish, "snapshot": {"product_matches": list(mapped.values()), "purchase_gaps": gaps}})
         )
@@ -689,7 +805,7 @@ def explicit_minutes(content):
     return int(match[1]) if match and 0 < int(match[1]) <= 1440 else None
 
 
-def require_recipe_quotes(dish, document):
+def require_recipe_quotes(dish, document, *, meal_type=None):
     """完整原文须与用于排序的分片解析一致，不能凭分片哈希代替原文核对。"""
     from yuxi.services.reference_recipe_matching import parse_reference_recipe
     from yuxi.services.reference_meal_composition import is_plain_reference_staple
@@ -698,7 +814,7 @@ def require_recipe_quotes(dish, document):
     if (
         not parsed
         or parsed.review_sections
-        or is_plain_reference_staple(parsed.name, parsed.ingredients)
+        or is_plain_reference_staple(parsed.name, parsed.ingredients, meal_type=meal_type)
         or parsed.name != dish["name"]
         or list(parsed.ingredients) != dish["ingredients"]
         or list(parsed.steps) != dish["steps"]

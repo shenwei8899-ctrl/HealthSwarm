@@ -123,7 +123,7 @@ class ReferenceContextMiddleware(AgentMiddleware):
             if not catalog and not any(m.name == "find_reference_products" for m in successful):
                 next_tool = "find_reference_products"
             elif "meal_targets" in context:
-                missing = self._reference_menu_missing(current[start + 1 :], successful)
+                missing, valid_batches = self._reference_menu_missing_options(current[start + 1 :], successful)
                 if missing:
                     if MealPlanResultMiddleware._reference_read_not_searched(request.state):
                         return await handler(request)
@@ -141,11 +141,28 @@ class ReferenceContextMiddleware(AgentMiddleware):
                         return await self._reference_read_question(request, handler, None)
                     read_tool = next(tool for tool in request.tools if tool.name == "read_reference_recipe")
                     original = request.system_message.text if request.system_message else ""
-                    instruction = (
-                        "本轮检索回执已给出须打开的菜谱编号。本次只调用read_reference_recipe，"
-                        f"recipes参数必须恰好是{json.dumps(missing, ensure_ascii=False)}。"
-                        "不得改用保存工具或其他编号。"
+                    allow_menu_choice = (
+                        len(valid_batches) >= 2
+                        and reads == 0
+                        and self._user_has_explicit_meal_preference(current[start])
                     )
+                    if allow_menu_choice:
+                        options_preview = [
+                            {"menu_index": idx, "recipes": batch} for idx, batch in enumerate(valid_batches)
+                        ]
+                        instruction = (
+                            f"本轮检索回执已给出 {len(valid_batches)} 套均通过三餐骨架与安全校验的备选菜单。"
+                            "请结合用户本轮具体偏好从中选定最贴合的一套，本次只调用 read_reference_recipe，"
+                            f"recipes 参数必须恰好等于以下任一备选的首批编号：{json.dumps(options_preview, ensure_ascii=False)}。"
+                            "不得改用保存工具或混选不同菜单的编号。"
+                        )
+                    else:
+                        instruction = (
+                            "本轮检索回执已给出须打开的菜谱编号。本次只调用read_reference_recipe，"
+                            f"recipes参数必须恰好是{json.dumps(missing, ensure_ascii=False)}。"
+                            "不得改用保存工具或其他编号。"
+                        )
+                    allowed_batches = valid_batches if allow_menu_choice else [missing]
                     read_request = request.override(
                         tools=[read_tool],
                         tool_choice={"type": "function", "function": {"name": "read_reference_recipe"}},
@@ -153,18 +170,21 @@ class ReferenceContextMiddleware(AgentMiddleware):
                         system_message=SystemMessage(content=f"{original}\n\n{instruction}"),
                     )
                     response = await handler(read_request)
-                    if self._reference_menu_read_matches(response, missing):
+                    if any(self._reference_menu_read_matches(response, batch) for batch in allowed_batches):
                         return response
 
                     from yuxi.services.health_consultation_service import require_consultation_attempt
 
                     await require_consultation_attempt(request.runtime.context, current)
                     prior_usage = TokenUsageMiddleware().build_snapshot(read_request, response)
+                    retry_instruction = (
+                        "本轮检索回执已给出须打开的菜谱编号。本次只调用read_reference_recipe，"
+                        f"recipes参数必须恰好是{json.dumps(missing, ensure_ascii=False)}。"
+                        "不得改用保存工具或其他编号。上次未按编号调用，只有这一次修正机会。"
+                    )
                     retry_request = read_request.override(
                         state={**read_request.state, "token_usage": prior_usage},
-                        system_message=SystemMessage(
-                            content=f"{original}\n\n{instruction}上次未按编号调用，只有这一次修正机会。"
-                        ),
+                        system_message=SystemMessage(content=f"{original}\n\n{retry_instruction}"),
                     )
                     retry = await handler(retry_request)
                     if self._reference_menu_read_matches(retry, missing):
@@ -226,18 +246,69 @@ class ReferenceContextMiddleware(AgentMiddleware):
         return response
 
     @staticmethod
-    def _reference_menu_missing(messages, successful):
-        """从当前检索回执选首个可核对菜单，批量打开尚未读取的原谱。"""
+    def _user_has_explicit_meal_preference(human_message):
+        """识别用户在聊天中是否提出了具体菜品/风格/口味诉求（区别于首页一键自动生成）。"""
+        text = (getattr(human_message, "text", None) or str(getattr(human_message, "content", "") or "")).strip()
+        if not text:
+            return False
+        generic = {
+            "生成今日餐单",
+            "安排今日餐单",
+            "帮我安排今日餐单",
+            "请生成今日餐单",
+            "生成今天餐单",
+            "安排今天餐单",
+            "重新生成",
+            "帮我生成今天三餐",
+        }
+        if text in generic:
+            return False
+        return any(
+            kw in text
+            for kw in (
+                "想吃",
+                "想喝",
+                "不想",
+                "不要",
+                "别放",
+                "少油",
+                "清淡",
+                "微辣",
+                "不吃辣",
+                "粥",
+                "面",
+                "汤",
+                "鱼",
+                "虾",
+                "鸡",
+                "牛",
+                "猪",
+                "蛋",
+                "豆腐",
+                "蔬菜",
+                "快手",
+                "简单",
+                "粤菜",
+                "川菜",
+                "湘菜",
+                "家常",
+                "换",
+            )
+        )
+
+    @staticmethod
+    def _reference_menu_missing_options(messages, successful):
+        """若本轮已打开某套备选菜单的菜谱则锁定该套继续读完；否则返回全部合规菜单首批供模型按偏好选定。"""
         saves = [
             message
             for message in messages
             if isinstance(message, ToolMessage) and message.name == "save_reference_meal_plan"
         ]
         if saves:
-            return None
+            return None, []
         searches = [json.loads(message.content) for message in successful if message.name == "search_reference_recipes"]
         if not searches or not isinstance(searches[-1].get("menus"), list):
-            return None
+            return None, []
         hits = {
             (item.get("file_id"), item.get("chunk_id"))
             for item in searches[-1].get("items", [])
@@ -250,15 +321,39 @@ class ReferenceContextMiddleware(AgentMiddleware):
             for item in json.loads(message.content).get("items", [json.loads(message.content)])
             if isinstance(item, dict)
         }
+        valid_menus = []
         for menu in searches[-1]["menus"]:
             refs = [(dish.get("file_id"), dish.get("chunk_id")) for meal in menu for dish in meal.get("dishes", [])]
             if refs and all(file_id and chunk_id and (file_id, chunk_id) in hits for file_id, chunk_id in refs):
-                return [
-                    {"file_id": file_id, "chunk_id": chunk_id}
-                    for file_id, chunk_id in dict.fromkeys(refs)
-                    if (file_id, chunk_id) not in opened
-                ][:3]
-        return None
+                valid_menus.append(list(dict.fromkeys(refs)))
+        if not valid_menus:
+            return None, []
+        # 若模型已经按某一套合法菜单开始打开原谱，锁定该套并续读其剩余菜谱
+        if opened:
+            for refs in valid_menus:
+                if opened <= set(refs):
+                    remaining = [
+                        {"file_id": file_id, "chunk_id": chunk_id}
+                        for file_id, chunk_id in refs
+                        if (file_id, chunk_id) not in opened
+                    ][:3]
+                    return remaining, [remaining] if remaining else []
+        batches = []
+        for refs in valid_menus:
+            batch = [
+                {"file_id": file_id, "chunk_id": chunk_id}
+                for file_id, chunk_id in refs
+                if (file_id, chunk_id) not in opened
+            ][:3]
+            if batch and batch not in batches:
+                batches.append(batch)
+        return (batches[0] if batches else []), batches
+
+    @staticmethod
+    def _reference_menu_missing(messages, successful):
+        """从当前检索回执选首个可核对菜单，批量打开尚未读取的原谱。"""
+        missing, _ = ReferenceContextMiddleware._reference_menu_missing_options(messages, successful)
+        return missing
 
     @staticmethod
     def _reference_menu_read_matches(response, missing):
@@ -641,7 +736,11 @@ class MealPlanResultMiddleware(AgentMiddleware):
                 payload.pop("current_daily_plan", None)
         elif message.name == "search_reference_recipes":
             payload["items"] = [
-                {key: item[key] for key in ("file_id", "name", "purchase_status")}
+                {
+                    key: item[key]
+                    for key in ("file_id", "name", "purchase_status", "dish_role", "heaviness", "cuisine_tags")
+                    if key in item
+                }
                 for item in payload["items"]
             ]
         else:

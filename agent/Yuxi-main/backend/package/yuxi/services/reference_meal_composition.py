@@ -113,8 +113,17 @@ def meal_age_band(birth_date, plan_date):
     )
 
 
-def validate_reference_meal_composition(meals, selection, *, policy_version=REFERENCE_MEAL_POLICY_VERSION):
-    """按任务绑定的规则核对菜品、道数和替代。"""
+def validate_reference_meal_composition(
+    meals,
+    selection,
+    *,
+    policy_version=REFERENCE_MEAL_POLICY_VERSION,
+    profiles=None,
+    member_rules=None,
+):
+    """按任务绑定的规则核对菜品、道数、替代及画像三餐合理性护栏。"""
+    from yuxi.services.reference_meal_profile_engine import meal_skeleton_issues
+
     targets = reference_meal_targets(selection, policy_version=policy_version)
     diners = set(selection["participant_ids"])
     for meal in meals:
@@ -130,13 +139,18 @@ def validate_reference_meal_composition(meals, selection, *, policy_version=REFE
             raise HealthVisionError("reference_meal_incomplete", f"{name}的调味料不能单独作为一道菜，请补查菜品")
         if policy_version == REFERENCE_MEAL_POLICY_VERSION:
             for dish in recipes:
-                validate_reference_dish(dish.get("name", ""), dish["ingredients"])
+                validate_reference_dish(dish.get("name", ""), dish["ingredients"], meal_type=meal["meal_type"])
         lower, upper = target["shared_min"], target["shared_max"]
         if not lower <= len(shared) <= upper:
             expected = str(lower) if lower == upper else f"{lower}–{upper}"
             raise HealthVisionError(
                 "reference_meal_incomplete", f"{name}需安排{expected}道共用菜，目前{len(shared)}道。请补查或调整菜品"
             )
+
+        if profiles:
+            issues = meal_skeleton_issues(meal["meal_type"], list(shared.values()), profiles, member_rules)
+            if issues:
+                raise HealthVisionError("reference_meal_incomplete", f"{name}{issues[0]}，请调整菜品")
 
         served = {member_id: dict(shared) for member_id in diners}
         for dish in alternatives:
@@ -167,15 +181,20 @@ def validate_reference_meal_composition(meals, selection, *, policy_version=REFE
                 )
 
 
-def validate_reference_dish(name, ingredients):
-    """拦截占用一道菜名额的单独基础主食。"""
-    if is_plain_reference_staple(name, ingredients):
+_BREAKFAST_PORRIDGE_NAME = re.compile(r"(?:[清白米]粥|小米粥|白(?:米)?稀[飯饭])")
+
+
+def validate_reference_dish(name, ingredients, *, meal_type=None):
+    """午晚餐拦截单独白饭/白粥；早餐允许正常粥类作为主食。"""
+    if is_plain_reference_staple(name, ingredients, meal_type=meal_type):
         raise HealthVisionError("reference_meal_incomplete", f"「{name}」由用户自行准备，请换一道菜谱")
 
 
-def is_plain_reference_staple(name, ingredients):
-    """菜名和原料均指向单独米饭或白粥时才排除。"""
+def is_plain_reference_staple(name, ingredients, *, meal_type=None):
+    """菜名和原料均指向单独米饭或（非早餐）白粥时才排除。"""
     title = normalize("NFKC", "".join(name.split()))
+    if meal_type == "breakfast" and _BREAKFAST_PORRIDGE_NAME.search(title):
+        return False
     if not _PLAIN_STAPLE_NAME.fullmatch(title):
         return False
     foods = [

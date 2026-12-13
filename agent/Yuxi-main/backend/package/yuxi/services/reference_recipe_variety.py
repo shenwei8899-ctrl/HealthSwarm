@@ -7,6 +7,11 @@ from datetime import date
 from hashlib import sha256
 
 from yuxi.services.health_vision_types import HealthVisionError
+from yuxi.services.reference_meal_profile_engine import score_dish_profile, summarize_member_dietary_rules
+
+
+BREAKFAST_WEEK_REPEAT_LIMIT = 3
+MAIN_MEAL_WEEK_REPEAT_LIMIT = 2
 
 
 def dish_keys(dish):
@@ -36,24 +41,28 @@ def unique_reference_candidates(items, limit=24):
 
 
 def variety_context(history, selection, members=()):
-    """同家庭邻日不重、7天内单菜最多2次，并汇总人群年龄段、慢病与饮食目标软偏好。"""
+    """同家庭邻日不重、7天内午晚单菜最多2次、早餐基础菜最多3次，并汇总建档偏好与人群规则。"""
     day = date.fromisoformat(selection["plan_date"])
-    excluded, recent, popular, week_counts = set(), Counter(), Counter(), Counter()
+    adjacent_excluded, recent, popular, week_counts = set(), Counter(), Counter(), Counter()
     for family, saved_day, meals in history:
         age = (day - date.fromisoformat(saved_day)).days
         keys = set().union(*(dish_keys(d) for m in meals for d in m.get("dishes", [])))
         popular.update(keys)
         if family == selection["family_id"]:
             if abs(age) <= 1:
-                excluded.update(keys)
+                adjacent_excluded.update(keys)
             else:
                 if abs(age) <= 6:
                     week_counts.update(keys)
                 if 1 < age <= 14:
                     recent.update(keys)
-    for key, count in week_counts.items():
-        if count >= 2:
-            excluded.add(key)
+    excluded_main = set(adjacent_excluded) | {
+        key for key, count in week_counts.items() if count >= MAIN_MEAL_WEEK_REPEAT_LIMIT
+    }
+    excluded_breakfast = set(adjacent_excluded) | {
+        key for key, count in week_counts.items() if count >= BREAKFAST_WEEK_REPEAT_LIMIT
+    }
+    excluded = set(excluded_main)
 
     preferences, stage_goals, goals, conditions, age_bands = [], [], [], [], []
     for member in members or ():
@@ -69,8 +78,16 @@ def variety_context(history, selection, members=()):
             age_bands.append(str(member["age_band"]))
         for field in ("cuisines", "flavors", "tastePreferences"):
             preferences.extend(str(value).strip() for value in dietary.get(field, []) if str(value).strip())
+    seed = f"{selection['family_id']}:{selection['plan_date']}"
+    member_rules = summarize_member_dietary_rules(members or (), seed=seed)
     return {
         "excluded": excluded,
+        "adjacent_excluded": adjacent_excluded,
+        "excluded_by_meal": {
+            "breakfast": excluded_breakfast,
+            "lunch": excluded_main,
+            "dinner": excluded_main,
+        },
         "week_counts": week_counts,
         "recent": recent,
         "popular": popular,
@@ -79,7 +96,8 @@ def variety_context(history, selection, members=()):
         "goals": goals,
         "conditions": conditions,
         "age_bands": age_bands,
-        "seed": f"{selection['family_id']}:{selection['plan_date']}",
+        "member_rules": member_rules,
+        "seed": seed,
     }
 
 
@@ -248,11 +266,20 @@ def score_recipe_for_members(content: str, variety: dict | None) -> int:
     return preference
 
 
-def candidate_priority(keys, content, variety):
-    """合格相关候选先尊重人群慢病/口味偏好，再减少近期与公共重复。"""
+def candidate_priority(keys, content, variety, *, profile=None, meal_type=None):
+    """合格相关候选先尊重结构化菜谱画像与人群偏好，再减少近期与公共重复。"""
     if not variety:
         return ()
-    preference = score_recipe_for_members(content, variety)
+    text_score = score_recipe_for_members(content, variety)
+    if profile is not None:
+        preference = score_dish_profile(
+            profile,
+            meal_type,
+            variety.get("member_rules"),
+            fallback_text_score=text_score,
+        )
+    else:
+        preference = text_score
     return (
         preference,
         -max((variety["recent"][key] for key in keys), default=0),
@@ -286,14 +313,17 @@ def balanced_candidates(ranked, limit=24):
 
 
 def validate_variety(history, selection, meals, *, current_menus=(), actor_uid=None):
-    """同家庭邻日不重、7天内单菜最多2次；跨家庭同日整套验重保留。"""
+    """同家庭邻日不重、7天内午晚最多2次、早餐最多3次；跨家庭同日整套验重保留。"""
     policy = variety_context(history, selection)
-    if any(dish_keys(d) & policy["excluded"] for m in meals for d in m["dishes"]):
-        raise HealthVisionError(
-            "reference_recipe_repeated",
-            "所选菜品在本家庭当天/相邻日期已安排，或7天内已达2次上限，请检索其他菜谱",
-            422,
-        )
+    by_meal = policy.get("excluded_by_meal") or {}
+    for meal in meals:
+        meal_excluded = by_meal.get(meal.get("meal_type"), policy["excluded"])
+        if any(dish_keys(d) & meal_excluded for d in meal["dishes"]):
+            raise HealthVisionError(
+                "reference_recipe_repeated",
+                "所选菜品在本家庭当天/相邻日期已安排，或7天内已达重复上限，请检索其他菜谱",
+                422,
+            )
     own = {}
     if actor_uid is not None:
         own = next(

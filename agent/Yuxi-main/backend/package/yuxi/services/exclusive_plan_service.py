@@ -431,9 +431,13 @@ def project_reference_pricing(row, entries, sources, *, current=None, include_ga
 
 
 def _project_preview_dish(meal_type, dish, displays, search_excluded_ids):
-    """仅替换展示字段，保留菜谱身份、来源和采购依据。"""
-    display = displays.get(translation_key(dish)) if displays else None
+    """仅替换展示字段，保留菜谱身份、来源和采购依据，目录菜谱套用审核成品封面。"""
+    from yuxi.services.reference_catalog_recipe import CATALOG_PREFIX, catalog_cover_display
+
+    is_catalog = str(dish.get("file_id") or "").startswith(CATALOG_PREFIX)
+    display = None if is_catalog else (displays.get(translation_key(dish)) if displays else None)
     visible = display or dish
+    dish_with_cover = catalog_cover_display(dish)
     recipe = {
         "id": meal_type + ":" + dish["file_id"],
         "meal_type": meal_type,
@@ -442,9 +446,9 @@ def _project_preview_dish(meal_type, dish, displays, search_excluded_ids):
         "steps": visible["steps"],
         "source": dish["source"],
         "portion_note": dish.get("portion_note"),
-        "recipe_snapshot": {key: dish.get(key) for key in ("image_url", "cooking_minutes", "source")},
+        "recipe_snapshot": {key: dish_with_cover.get(key) for key in ("image_url", "cooking_minutes", "source")},
     }
-    if display is None and dish["file_id"] in search_excluded_ids:
+    if not is_catalog and display is None and dish["file_id"] in search_excluded_ids:
         recipe.update(
             recipe_name="菜谱暂不可展示",
             ingredients=[],

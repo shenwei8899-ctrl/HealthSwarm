@@ -289,6 +289,18 @@ async def get_reference_context(context):
         )
         if current_plan["version"] != current["selection"]["daily_base_version"]:
             raise HealthVisionError("daily_plan_version_changed", "今日计划已有更新，请重新读取后调整", 409)
+    meal_targets_payload = None
+    if modern:
+        from yuxi.services.reference_meal_profile_engine import describe_table_skeleton
+
+        raw_targets = reference_meal_targets(current["selection"], policy_version=policy_version)
+        meal_targets_payload = {
+            meal_type: {
+                **target,
+                "table_skeleton": describe_table_skeleton(meal_type, target["shared_min"]),
+            }
+            for meal_type, target in raw_targets.items()
+        }
     result = {
         "scope": "daily_reference",
         **current,
@@ -297,7 +309,7 @@ async def get_reference_context(context):
         **(
             {
                 "diner_count": len(current["members"]),
-                "meal_targets": reference_meal_targets(current["selection"], policy_version=policy_version),
+                "meal_targets": meal_targets_payload,
             }
             if modern
             else {}
@@ -1138,7 +1150,25 @@ async def save_reference_plan(context, draft):
         policy_version = binding.initial_planner_selection.get("meal_policy_version")
         modern = policy_version in BATCH_REFERENCE_MEAL_POLICY_VERSIONS
         if modern:
-            validate_reference_meal_composition(meals, current["selection"], policy_version=policy_version)
+            from yuxi.services.reference_catalog_recipe import catalog_profiles_for_documents
+            from yuxi.services.reference_meal_profile_engine import summarize_member_dietary_rules
+
+            plan_profiles = catalog_profiles_for_documents(documents.values())
+            member_rules = (
+                summarize_member_dietary_rules(
+                    current["members"],
+                    seed=f"{current['selection']['family_id']}:{current['selection']['plan_date']}",
+                )
+                if plan_profiles
+                else None
+            )
+            validate_reference_meal_composition(
+                meals,
+                current["selection"],
+                policy_version=policy_version,
+                profiles=plan_profiles or None,
+                member_rules=member_rules,
+            )
         contexts = await tool_payloads(session, run, "get_reference_plan_context")
         if not contexts:
             raise HealthVisionError("reference_receipt_invalid", "请先读取当前就餐成员的配餐上下文", 409)

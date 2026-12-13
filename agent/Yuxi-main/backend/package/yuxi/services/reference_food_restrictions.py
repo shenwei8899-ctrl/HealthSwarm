@@ -6,6 +6,8 @@ from yuxi.repositories.shop_catalog_repository import lookup_restriction_ingredi
 from yuxi.services.health_vision_types import HealthVisionError
 from yuxi.services.reference_recipe_matching import ingredient_food
 
+UNVERIFIED_REFERENCE_SKU_DETAIL = "暂无已核对该饮食限制的商城规格，请核对配料资料后再准备。"
+
 GROUP_RESTRICTION_MAP = {
     "seafood": {
         "triggers": ("海鲜", "水产", "水产海鲜", "鱼虾蟹", "鱼虾", "seafood"),

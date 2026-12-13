@@ -34,18 +34,25 @@ async def start_plan_images(uid, fid, gid, *, retry=False):
 
 
 async def read_plan_images(uid, fid, gid, tier, day_no):
-    """仅返回当前一天已经核验原文的图片及持久任务状态。"""
+    """仅返回当前一天已经核验原文的图片及持久任务状态；目录菜谱直接返回已冻结封面。"""
     from yuxi.services.exclusive_plan_browse import read_plan_day
+    from yuxi.services.reference_catalog_recipe import CATALOG_PREFIX
 
     day = await read_plan_day(uid, fid, gid, tier, day_no, for_images=True)
     dishes = day["raw_dishes"]
     task = await tasker.find_task_by_payload(task_type="exclusive_recipe_images_v1", payload_match={"group_id": gid})
     images = await cached_plan_images(dishes)
-    return {"day_no": day_no, "status": task.status if task else "not_started", "images": images}
+    all_catalog_ready = bool(dishes) and all(
+        str(d.get("file_id") or "").startswith(CATALOG_PREFIX) and d.get("image_url") for d in dishes
+    )
+    status = task.status if task else ("completed" if all_catalog_ready else "not_started")
+    return {"day_no": day_no, "status": status, "images": images}
 
 
 async def run_plan_images(context):
-    """分批重新核验已保存原谱，网络生成时不持家庭事务。"""
+    """分批重新核验已保存原谱，目录菜谱冻结数据库封面，旧库菜谱沿用豆包补图。"""
+    from yuxi.services.reference_catalog_recipe import CATALOG_PREFIX, freeze_catalog_cover
+
     uid, fid, gid = (context.payload[k] for k in ("uid", "family_id", "group_id"))
     async with pg_manager.get_async_session_context() as session:
         await require_service_notice(session, uid)
@@ -63,6 +70,7 @@ async def run_plan_images(context):
     for offset in range(0, len(dishes), 3):
         await context.raise_if_cancelled()
         batch = dishes[offset : offset + 3]
+        legacy_batch = []
         async with pg_manager.get_async_session_context() as session:
             _, current = await image_context(session, uid, fid, gid)
             from yuxi.services.exclusive_reference_plan import verified_reference_document
@@ -79,8 +87,14 @@ async def run_plan_images(context):
                     document["content"], reference_member_restrictions(current["current"]["members"])
                 ):
                     raise HealthVisionError("source_invalidated", "菜谱不符合当前限制", 410)
-        results = await prepare_recipe_images([{"dishes": batch}])
-        failed += sum(not result for result in results)
+                if str(dish.get("file_id") or "").startswith(CATALOG_PREFIX) or document.get("recipe_id"):
+                    if not dish.get("image_url"):
+                        await freeze_catalog_cover(session, document)
+                else:
+                    legacy_batch.append(dish)
+        if legacy_batch:
+            results = await prepare_recipe_images([{"dishes": legacy_batch}])
+            failed += sum(not result for result in results)
         await context.set_progress(min(offset + 3, len(dishes)) / max(len(dishes), 1) * 100, "正在补齐菜品图片")
     if failed:
         raise RuntimeError("Exclusive recipe images incomplete; retry missing images")
@@ -88,12 +102,20 @@ async def run_plan_images(context):
 
 
 async def cached_plan_images(dishes):
-    """按来源键去重并限制对象存储并发，缺图保留明确空值。"""
+    """按来源键去重；目录菜谱直接返回已冻结/审核封面，旧库菜谱查公共生图缓存。"""
+    from yuxi.services.reference_catalog_recipe import CATALOG_PREFIX, catalog_cover_display
+
     unique = {recipe_image_key(d): d for d in dishes}
     semaphore = asyncio.Semaphore(6)
 
     async def read(key, dish):
         """单份图只查询一次，不触发生成。"""
+        if str(dish.get("file_id") or "").startswith(CATALOG_PREFIX) and dish.get("image_url"):
+            visible = catalog_cover_display(dish)
+            return key, {
+                "image_url": visible["image_url"],
+                **({"image_source": visible["image_source"]} if visible.get("image_source") else {}),
+            }
         async with semaphore:
             return key, await generated_recipe_image(dish, strict=True)
 

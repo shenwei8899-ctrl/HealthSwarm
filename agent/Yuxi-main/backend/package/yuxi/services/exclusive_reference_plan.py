@@ -102,13 +102,23 @@ async def exclusive_reference_context(session, uid, fid, *, day=None, start_date
         },
         "reference": current["sources"],
     }
-    documents = (
-        await asyncio.to_thread(prepare_reference_documents, await reference_recipe_rows(session))
-        if load_documents
-        else []
-    )
+    use_catalog = False
+    profiles = {}
+    documents = []
+    if load_documents:
+        from yuxi.services.reference_catalog_recipe import (
+            catalog_search_rows_and_profiles,
+            new_reference_uses_catalog,
+        )
+
+        use_catalog = new_reference_uses_catalog()
+        if use_catalog:
+            rows, profiles = await catalog_search_rows_and_profiles(session)
+        else:
+            rows = await reference_recipe_rows(session)
+        documents = await asyncio.to_thread(prepare_reference_documents, rows)
     translations_by_key = {}
-    if load_documents and documents:
+    if load_documents and documents and not use_catalog:
         en_dishes = {}
         for doc in documents:
             parsed = doc.get("parsed")
@@ -152,6 +162,8 @@ async def exclusive_reference_context(session, uid, fid, *, day=None, start_date
             }
         ),
         "documents": documents,
+        "profiles": profiles,
+        "use_catalog": use_catalog,
         "verified_documents": {},
     }
 
@@ -293,7 +305,9 @@ def generate_reference_day(context, tier, previous, seed, catalog, *, cost_cache
 
 
 async def prepare_reference_day(session, context, entry, catalog, *, product_index=None):
-    """新菜单从摘要一致的完整原谱取内容，再严格核验并重算采购。"""
+    """新菜单从摘要一致的完整原谱取内容，冻结目录封面并严格核验、重算采购。"""
+    from yuxi.services.reference_catalog_recipe import catalog_cover_display, freeze_catalog_cover
+
     for meal in entry["meals"]:
         for dish in meal["dishes"]:
             document = await verified_reference_document(session, context, dish)
@@ -301,6 +315,11 @@ async def prepare_reference_day(session, context, entry, catalog, *, product_ind
             if parsed is None or parsed.review_sections:
                 raise HealthVisionError("reference_quote_invalid", "菜谱完整原文暂时无法完整解析", 422)
             dish.update(name=parsed.name, ingredients=list(parsed.ingredients), steps=list(parsed.steps))
+            if document.get("recipe_id"):
+                dish["recipe_id"] = document["recipe_id"]
+                if not dish.get("image_url"):
+                    dish.update(await freeze_catalog_cover(session, document))
+                dish.update(catalog_cover_display(dish))
     await validate_reference_days(session, context, [entry])
     food_restrictions = context["current"].get("food_restrictions") or []
     entry["procurement"] = reference_procurement(
@@ -316,6 +335,9 @@ async def prepare_reference_day(session, context, entry, catalog, *, product_ind
 
 async def validate_reference_days(session, context, entries):
     """发布整期菜单时保留连续日期和跨日重复检查。"""
+    from yuxi.services.reference_catalog_recipe import catalog_profiles_for_documents
+    from yuxi.services.reference_meal_profile_engine import summarize_member_dietary_rules
+
     history = []
     for entry in entries:
         checked = await validate_reference_day(session, context, entry)
@@ -326,20 +348,37 @@ async def validate_reference_days(session, context, entries):
         ):
             raise HealthVisionError("source_invalidated", "计划日期不连续，请重新准备", 410)
         if not entry.get("roster_preserved_meals"):
-            validate_reference_meal_composition(checked, selection)
+            all_dishes = [d for m in checked for d in m["dishes"]]
+            day_profiles = {
+                **(context.get("profiles") or {}),
+                **catalog_profiles_for_documents(all_dishes),
+            }
+            member_rules = summarize_member_dietary_rules(
+                context["current"]["members"], seed=f"{selection['family_id']}:{selection['plan_date']}"
+            )
+            validate_reference_meal_composition(
+                checked,
+                selection,
+                profiles=day_profiles or None,
+                member_rules=member_rules if day_profiles else None,
+            )
             validate_variety(history[-14:], selection, checked)
         history.append((selection["family_id"], selection["plan_date"], checked))
         entry["meals"] = checked
 
 
 async def validate_reference_day(session, context, entry, *, require_translation=True):
-    """浏览只验证当天原谱及三餐组成，保留个人替代菜字段与缓存中文译文。"""
+    """浏览只验证当天原谱及三餐组成，保留个人替代菜、目录封面与缓存中文译文。"""
+    from yuxi.services.reference_catalog_recipe import CATALOG_PREFIX, catalog_profiles_for_documents
+    from yuxi.services.reference_meal_profile_engine import summarize_member_dietary_rules
+
     if entry.get("mode") != "reference":
         raise HealthVisionError("source_invalidated", "旧版计划需重新准备", 410)
     if sorted(meal["meal_type"] for meal in entry["meals"]) != ["breakfast", "dinner", "lunch"]:
         raise HealthVisionError("source_invalidated", "计划三餐不完整，请重新准备", 410)
     documents = context["verified_documents"]
     meals = []
+    preserved_media = {}
     for meal in entry["meals"]:
         if meal["meal_type"] in entry.get("roster_preserved_meals", []):
             continue
@@ -347,14 +386,25 @@ async def validate_reference_day(session, context, entry, *, require_translation
         for dish in meal["dishes"]:
             doc = await verified_reference_document(session, context, dish)
             payload_dish = {key: dish[key] for key in ("file_id", "chunk_id", "name", "ingredients", "steps")}
+            preserved_media[(meal["meal_type"], dish["file_id"])] = {
+                key: dish[key]
+                for key in ("recipe_id", "image_url", "image_source", "cooking_minutes")
+                if dish.get(key) is not None
+            }
+            if doc.get("recipe_id"):
+                preserved_media[(meal["meal_type"], dish["file_id"])].setdefault("recipe_id", doc["recipe_id"])
             if dish.get("alternative_for"):
                 payload_dish["alternative_for"] = list(dish["alternative_for"])
                 payload_dish["replaces_file_id"] = dish.get("replaces_file_id")
             if dish.get("display_zh"):
                 payload_dish["display_zh"] = dish["display_zh"]
-            elif require_translation and any(
-                needs_translation(t)
-                for t in (payload_dish["name"], *payload_dish["ingredients"], *payload_dish["steps"])
+            elif (
+                require_translation
+                and not str(dish["file_id"]).startswith(CATALOG_PREFIX)
+                and any(
+                    needs_translation(t)
+                    for t in (payload_dish["name"], *payload_dish["ingredients"], *payload_dish["steps"])
+                )
             ):
                 source_meta = {
                     k: doc[k] for k in ("file_id", "chunk_id", "kb_id", "filename", "file_hash", "chunks_hash")
@@ -381,11 +431,29 @@ async def validate_reference_day(session, context, entry, *, require_translation
         if meals
         else []
     )
+    for meal in checked:
+        for dish in meal["dishes"]:
+            extra = preserved_media.get((meal["meal_type"], dish["file_id"]))
+            if extra:
+                dish.update(extra)
     selection = context["selection"].model_dump(mode="json") | {"plan_date": entry["day"]["plan_date"]}
     if entry.get("roster_preserved_meals"):
         preserved = [m for m in entry["meals"] if m["meal_type"] in entry["roster_preserved_meals"]]
         return sorted([*checked, *preserved], key=lambda m: ("breakfast", "lunch", "dinner").index(m["meal_type"]))
-    validate_reference_meal_composition(checked, selection)
+    all_dishes = [d for m in checked for d in m["dishes"]]
+    day_profiles = {
+        **(context.get("profiles") or {}),
+        **catalog_profiles_for_documents(all_dishes),
+    }
+    member_rules = summarize_member_dietary_rules(
+        context["current"]["members"], seed=f"{selection['family_id']}:{selection['plan_date']}"
+    )
+    validate_reference_meal_composition(
+        checked,
+        selection,
+        profiles=day_profiles or None,
+        member_rules=member_rules if day_profiles else None,
+    )
     return checked
 
 

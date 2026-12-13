@@ -117,10 +117,19 @@ async def run_exclusive_plan(context):
                     await validate_saved_days(session, fresh, entries)
                 row.status, row.updated_at = "ready", utc_now_naive()
                 from yuxi.services.exclusive_plan_images import queue_plan_images
+                from yuxi.services.reference_catalog_recipe import CATALOG_PREFIX
 
-                task, created = await queue_plan_images(session, row)
-                if created:
-                    image_tasks.append(task)
+                needs_image_job = any(
+                    not (str(d.get("file_id") or "").startswith(CATALOG_PREFIX) and d.get("image_url"))
+                    for entries in tiers.values()
+                    for entry in entries
+                    for meal in entry.get("meals", [])
+                    for d in meal.get("dishes", [])
+                )
+                if needs_image_job:
+                    task, created = await queue_plan_images(session, row)
+                    if created:
+                        image_tasks.append(task)
 
             await generate_exclusive_tiers(context, uid, fid, gid, policy, catalog)
             await context.run_owned_transaction(finish_preview)

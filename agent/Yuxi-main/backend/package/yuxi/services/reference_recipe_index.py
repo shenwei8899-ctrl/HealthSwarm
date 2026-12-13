@@ -114,11 +114,14 @@ async def reference_menu_search(
     use_catalog=False,
     products=None,
 ):
-    """共用一次原谱扫描，按任务规则计算可行组合。"""
-    from yuxi.services.reference_catalog_recipe import catalog_search_rows
+    """共用一次原谱扫描，按任务规则与画像分餐次计算可行组合。"""
+    from yuxi.services.reference_catalog_recipe import catalog_search_rows_and_profiles
     from yuxi.services.reference_menu_candidates import reference_menu_options
 
-    rows = await catalog_search_rows(session) if use_catalog else await reference_recipe_rows(session)
+    if use_catalog:
+        rows, profiles = await catalog_search_rows_and_profiles(session)
+    else:
+        rows, profiles = await reference_recipe_rows(session), {}
     stocked = [
         sku for sku in products or []
         if sku.get("sale_status") == "available" and int(sku.get("available_quantity") or 0) > 0
@@ -128,7 +131,7 @@ async def reference_menu_search(
 
     def search():
         documents = prepare_reference_documents(rows)
-        if policy_version == REFERENCE_MEAL_POLICY_VERSION:
+        if policy_version == REFERENCE_MEAL_POLICY_VERSION and not profiles:
             documents = [
                 document
                 for document in documents
@@ -136,29 +139,64 @@ async def reference_menu_search(
             ]
         analyzed = {}
 
-        def rank(query, limit, *, require_stock=market_only):
+        def rank(query, limit, *, require_stock=market_only, meal_type=None, pool_docs=documents):
             return rank_prepared_reference_recipes(
-                documents, stocked, available, query, limit, analyzed,
-                variety=variety, market_only=require_stock, prefer_market=use_catalog,
+                pool_docs,
+                stocked,
+                available,
+                query,
+                limit,
+                analyzed,
+                variety=variety,
+                market_only=require_stock,
+                prefer_market=use_catalog,
+                profiles=profiles or None,
+                meal_type=meal_type,
             )
 
-        ranked = [rank(query, 8) for query in queries]
-        if policy_version == FOOD_GROUP_MEAL_POLICY_VERSION:
-            targets = reference_meal_targets(selection, policy_version=policy_version)
-            groups = {group for target in targets.values() for group in target["food_groups"]}
-            gaps = previous[-1].get("coverage_gaps", []) if previous else []
-            missing = {group for gap in gaps for group in gap["missing_groups"]}
-            groups = sorted(groups, key=lambda group: (group not in missing, group))
-            ranked.extend(rank(group, len(documents) if previous else 8) for group in groups)
-        ranked.append(rank("", len(documents) if previous else 24))
-        result = reference_menu_options(
-            ranked,
-            selection,
-            history,
-            current_menus,
-            actor_uid,
-            policy_version=policy_version,
-        )
+        if profiles and policy_version == REFERENCE_MEAL_POLICY_VERSION:
+            ranked_by_meal = {}
+            for meal_type in selection["meal_types"]:
+                meal_docs = [
+                    doc
+                    for doc in documents
+                    if (parsed := doc["parsed"])
+                    and not is_plain_reference_staple(parsed.name, parsed.ingredients, meal_type=meal_type)
+                ]
+                meal_ranked = [rank(query, 12, meal_type=meal_type, pool_docs=meal_docs) for query in queries]
+                meal_ranked.append(
+                    rank("", len(meal_docs) if previous else 60, meal_type=meal_type, pool_docs=meal_docs)
+                )
+                ranked_by_meal[meal_type] = meal_ranked
+            result = reference_menu_options(
+                [batch for batches in ranked_by_meal.values() for batch in batches],
+                selection,
+                history,
+                current_menus,
+                actor_uid,
+                policy_version=policy_version,
+                ranked_by_meal=ranked_by_meal,
+                profiles=profiles,
+                member_rules=(variety or {}).get("member_rules"),
+            )
+        else:
+            ranked = [rank(query, 8) for query in queries]
+            if policy_version == FOOD_GROUP_MEAL_POLICY_VERSION:
+                targets = reference_meal_targets(selection, policy_version=policy_version)
+                groups = {group for target in targets.values() for group in target["food_groups"]}
+                gaps = previous[-1].get("coverage_gaps", []) if previous else []
+                missing = {group for gap in gaps for group in gap["missing_groups"]}
+                groups = sorted(groups, key=lambda group: (group not in missing, group))
+                ranked.extend(rank(group, len(documents) if previous else 8) for group in groups)
+            ranked.append(rank("", len(documents) if previous else 24))
+            result = reference_menu_options(
+                ranked,
+                selection,
+                history,
+                current_menus,
+                actor_uid,
+                policy_version=policy_version,
+            )
         if market_only and any(gap["reason"] != "variety" for gap in result["coverage_gaps"]):
             nearby = [item for query in queries for item in rank(query, 1, require_stock=False)]
             if not nearby:
@@ -371,8 +409,12 @@ def rank_prepared_reference_recipes(
     unique_dishes=False,
     market_only=False,
     prefer_market=False,
+    profiles=None,
+    meal_type=None,
 ):
-    """每个关键词独立评分，复用本次调用已解析的候选原谱。"""
+    """每个关键词独立评分，复用本次调用已解析的候选原谱与菜谱画像。"""
+    from yuxi.services.reference_meal_profile_engine import profile_allows_dish
+
     query = normalize_reference_query(query)
     terms = [term for term in re.findall(r"[\w\u4e00-\u9fff]+", query) if len(term) > 1]
     if query == "米饭":
@@ -395,8 +437,18 @@ def rank_prepared_reference_recipes(
     ]
     candidates = []
     excluded_file_ids = excluded_file_ids or set()
+    member_rules = (variety or {}).get("member_rules")
+    meal_excluded = (
+        (variety.get("excluded_by_meal") or {}).get(meal_type, variety["excluded"])
+        if variety and meal_type
+        else (variety["excluded"] if variety else set())
+    )
     for document in documents:
-        if document["source"]["file_id"] in excluded_file_ids:
+        file_id = document["source"]["file_id"]
+        if file_id in excluded_file_ids:
+            continue
+        prof = profiles.get(file_id) if profiles else None
+        if prof is not None and not profile_allows_dish(prof, meal_type, member_rules):
             continue
         title, content = document["title"], document["content"]
         if variety and variety.get("food_restrictions"):
@@ -424,7 +476,6 @@ def rank_prepared_reference_recipes(
         stock_hits = len(foods & available)
         if query and not group_query and not (title_hits or body_hits or title_food_hits or query_hits):
             continue
-        file_id = document["source"]["file_id"]
         parsed = document["parsed"]
         if parsed is None or parsed.review_sections:
             continue
@@ -441,7 +492,7 @@ def rank_prepared_reference_recipes(
         from yuxi.services.reference_recipe_variety import dish_keys, candidate_priority, candidate_rotation
 
         keys = dish_keys({"name": parsed.name, "source": {"file_id": file_id}})
-        if variety and keys & variety["excluded"]:
+        if variety and keys & meal_excluded:
             continue
         gaps = sum(item["status"] in {"needs_confirmation", "missing_product"} for item in matches)
         if market_only and (products is None or gaps):
@@ -452,21 +503,40 @@ def rank_prepared_reference_recipes(
         relevant_title = title_food_hits if query_foods else title_hits
         method_hits = sum(bool(re.search(pattern, title, re.I)) for pattern in methods)
         coverage = covered / max(required, 1)
-        score = (
-            exact_name,
-            bool(relevant_title),
-            method_hits,
-            not gaps if prefer_market else False,
-            *candidate_priority(keys, content, variety),
-            coverage >= 0.5,
-            candidate_rotation(keys, variety),
-            coverage,
-            -gaps,
-            relevant_title,
-            query_hits,
-            body_hits,
-            stock_hits,
-        )
+        priority = candidate_priority(keys, content, variety, profile=prof, meal_type=meal_type)
+        if prof is not None:
+            # 餐次合理性与建档偏好永远优先于商城满覆盖，绝不因缺 1 样食材把硬菜塞进早餐
+            score = (
+                exact_name,
+                bool(relevant_title),
+                method_hits,
+                *priority,
+                not gaps if prefer_market else False,
+                coverage >= 0.5,
+                candidate_rotation(keys, variety),
+                coverage,
+                -gaps,
+                relevant_title,
+                query_hits,
+                body_hits,
+                stock_hits,
+            )
+        else:
+            score = (
+                exact_name,
+                bool(relevant_title),
+                method_hits,
+                not gaps if prefer_market else False,
+                *priority,
+                coverage >= 0.5,
+                candidate_rotation(keys, variety),
+                coverage,
+                -gaps,
+                relevant_title,
+                query_hits,
+                body_hits,
+                stock_hits,
+            )
         candidates.append(
             (
                 score,
@@ -475,6 +545,16 @@ def rank_prepared_reference_recipes(
                     **(
                         {"recipe_id": file_id.removeprefix(CATALOG_PREFIX)}
                         if document["source"]["kb_id"] == CATALOG_SOURCE else {}
+                    ),
+                    **(
+                        {
+                            "dish_role": prof["dish_role"],
+                            "heaviness": prof["heaviness"],
+                            "cuisine_tags": list(prof["cuisine_tags"]),
+                            "prep_time_band": prof["prep_time_band"],
+                        }
+                        if prof is not None
+                        else {}
                     ),
                     "chunks_hash": chunks_hash,
                     "name": parsed.name,

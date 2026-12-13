@@ -4,7 +4,7 @@ export const diseaseOptions = ['糖尿病','高血压','高血脂','高尿酸／
 export const preferenceGroups = {
   goals: { title: '饮食目标', items: ['控糖','控压','控脂','低嘌呤','减脂','增肌','补充蛋白质','饮食均衡','改善蔬菜摄入','其他'] },
   tastePreferences: { title: '口味偏好', items: ['清淡','少油','少盐','偏甜','酸甜','咸鲜','微辣','香辣','麻辣','不吃辣','不限口味','自定义'] },
-  cuisines: { title: '菜系偏好', items: ['家常菜','粤菜','川菜','湘菜','鲁菜','苏菜','徽菜','快手菜','不限菜系','自定义'] },
+  cuisines: { title: '菜系偏好', items: ['家常菜','粤菜','川菜','湘菜','鲁菜','苏菜','浙菜','徽菜','东北菜','闽菜','云南菜','新疆菜','陕西/西北菜','快手菜','不限菜系'] },
 }
 export const restrictionFields = {
   allergy: { title: '食物过敏', status: 'allergyStatus', field: 'allergies', items: ['麸质谷物','含坚果','含乳','含大豆','含花生','含蛋','鱼类','含甲壳类'] },

@@ -364,12 +364,23 @@ test('other health goals stay unchanged on cancellation and only selected draft 
 
 test('independent cuisine and taste selectors preserve each others answers', () => {
   const member = reactive(completeMember())
-  const p = component('OnboardingHealthFields.vue', member, 'openExtras,draft,custom,saveExtras,toggle')
-  p.openExtras('cuisines'); p.custom.value = '合成自定义菜系'; p.saveExtras()
-  assert.deepEqual([...member.cuisines], ['合成自定义菜系'])
+  member.cuisines = ['旧自定义菜系']
+  const p = component('OnboardingHealthFields.vue', member, 'openExtras,draft,custom,saveExtras,toggle,cuisineOptions')
+  // 15 项标准菜系已补齐，且不再允许新增自定义菜系；老用户已有旧自定义标签可见并可点击移除
+  assert.ok(p.cuisineOptions.value.includes('陕西/西北菜'))
+  assert.ok(p.cuisineOptions.value.includes('快手菜'))
+  assert.ok(!p.cuisineOptions.value.includes('自定义'))
+  assert.ok(p.cuisineOptions.value.includes('旧自定义菜系'))
+  p.openExtras('cuisines')
+  p.toggle(p.draft.value, '旧自定义菜系')
+  p.toggle(p.draft.value, '陕西/西北菜')
+  p.toggle(p.draft.value, '快手菜')
+  p.custom.value = '合成自定义菜系'
+  p.saveExtras()
+  assert.deepEqual([...member.cuisines], ['陕西/西北菜', '快手菜'])
   assert.deepEqual([...member.tastePreferences], ['不限口味'])
   p.openExtras('tastePreferences'); p.custom.value = '合成自定义口味'; p.saveExtras()
-  assert.deepEqual([...member.cuisines], ['合成自定义菜系'])
+  assert.deepEqual([...member.cuisines], ['陕西/西北菜', '快手菜'])
   assert.deepEqual([...member.tastePreferences], ['合成自定义口味'])
   p.toggle(member.cuisines, '不限菜系'); assert.deepEqual([...member.cuisines], ['不限菜系'])
   p.toggle(member.cuisines, '粤菜'); assert.deepEqual([...member.cuisines], ['粤菜'])

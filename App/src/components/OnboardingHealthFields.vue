@@ -18,7 +18,7 @@ const extraOptions = computed(() => {
   const core = editor.value === 'goals' ? coreGoals : coreTastes
   return [...new Set([...preferenceGroups[field].items.filter(value => !core.includes(value) && !['其他', '自定义'].includes(value)), ...draft.value])]
 })
-const cuisineOptions = computed(() => [...new Set([...preferenceGroups.cuisines.items.filter(value => value !== '自定义'), ...props.member.cuisines])])
+const cuisineOptions = computed(() => [...new Set([...preferenceGroups.cuisines.items, ...(props.member.cuisines || []).filter(value => value && !['其他', '自定义'].includes(value))])])
 
 function toggle(list, value) {
   const index = list.indexOf(value)
@@ -43,8 +43,8 @@ function addCustom() {
   custom.value = ''
 }
 function saveExtras() {
-  addCustom()
-  if (editor.value === 'cuisines') { props.member.cuisines = [...draft.value]; editor.value = ''; return }
+  if (editor.value !== 'cuisines') addCustom()
+  if (editor.value === 'cuisines') { props.member.cuisines = draft.value.filter(value => value && !['其他', '自定义'].includes(value)); editor.value = ''; return }
   const field = editor.value === 'goals' ? 'goals' : 'tastePreferences'
   const core = editor.value === 'goals' ? coreGoals : coreTastes
   props.member[field] = [...new Set([...props.member[field].filter(value => core.includes(value)), ...draft.value])]
@@ -91,7 +91,7 @@ function saveExtras() {
     <view class="sheet extras-sheet" @click.stop>
       <view class="sheet-heading"><view><text class="support-copy">{{ member.name }} · 可多选</text><text class="card-title">{{ editorTitle }}</text></view><button class="close-sheet" aria-label="关闭其他选项" @click="editor = ''">×</button></view>
       <view class="option-grid"><button v-for="item in editor === 'cuisines' ? cuisineOptions : extraOptions" :key="item" :class="{ selected: draft.includes(item) }" :aria-pressed="draft.includes(item)" @click="toggle(draft, item)">{{ item }}</button></view>
-      <view class="custom-row"><input v-model="custom" class="custom-input" :placeholder="editor === 'goals' ? '补充饮食目标' : editor === 'cuisines' ? '补充菜系偏好' : '补充口味偏好'" /><button @click="addCustom()">添加</button></view>
+      <view v-if="editor !== 'cuisines'" class="custom-row"><input v-model="custom" class="custom-input" :placeholder="editor === 'goals' ? '补充饮食目标' : '补充口味偏好'" /><button @click="addCustom()">添加</button></view>
       <view class="sheet-actions"><button @click="editor = ''">取消</button><button class="selected" @click="saveExtras">保存</button></view>
     </view>
   </view>
