@@ -28,11 +28,23 @@ def translation_key(dish):
     )
 
 
+def _is_catalog_dish(dish) -> bool:
+    """判断菜品是否来自原生中文 PG 菜谱库（pg: 前缀），避免把 biangbiang面 / Q弹 误判为英文菜谱。"""
+    from yuxi.services.reference_catalog_recipe import CATALOG_PREFIX
+
+    if not isinstance(dish, dict):
+        return False
+    if str(dish.get("file_id") or "").startswith(CATALOG_PREFIX):
+        return True
+    source = dish.get("source")
+    return isinstance(source, dict) and str(source.get("file_id") or "").startswith(CATALOG_PREFIX)
+
+
 def checked_chinese_display(dish, display):
     """逐项验证中文、数字及单位；不把结构校验当作语义审核。"""
     originals = list(quote_pairs(dish))
     if display is None:
-        if any(needs_translation(text) for _, text in originals):
+        if not _is_catalog_dish(dish) and any(needs_translation(text) for _, text in originals):
             raise HealthVisionError("recipe_translation_missing", "英文菜谱缺少中文译文，请补充后保存", 422)
         return {k: copy.deepcopy(dish.get(k)) for k in QUOTE_FIELDS}
     translated = RecipeChineseDisplay.model_validate(display).model_dump(mode="json")
@@ -72,7 +84,7 @@ async def attach_chinese_display(session, meal):
     for dish in result["dishes"]:
         # 保存快照之外的展示数据不成为下一次读取的事实依据。
         dish.pop("display_zh", None)
-        if dish.get("recipe_text_source") == "original":
+        if dish.get("recipe_text_source") == "original" or _is_catalog_dish(dish):
             dish.pop("translation_status", None)
             continue
         record = await repository.get(translation_key(dish))

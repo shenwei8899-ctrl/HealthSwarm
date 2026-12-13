@@ -662,34 +662,37 @@ async def read_reference_recipe(context, file_id, chunk_id):
         if policy_version == FOOD_GROUP_MEAL_POLICY_VERSION and check.get("ingredients"):
             check["food_groups"] = sorted(recipe_food_groups(check["ingredients"]))
         if "name" in check:
-            from yuxi.services.recipe_translation_service import cached_chinese_display, needs_translation
+            if str(document.get("file_id") or "").startswith(CATALOG_PREFIX):
+                check["translation_status"] = "not_required"
+            else:
+                from yuxi.services.recipe_translation_service import cached_chinese_display, needs_translation
 
-            dish = {key: check[key] for key in ("name", "ingredients", "steps")}
-            dish.update(
-                portion_quote=None,
-                nutrition_quote=None,
-                source={
-                    key: document[key]
-                    for key in ("file_id", "chunk_id", "kb_id", "filename", "file_hash", "chunks_hash")
-                },
-            )
-            display = await cached_chinese_display(session, dish)
-            check["translation_status"] = (
-                "ready"
-                if display is not None
-                else "required"
-                if any(
-                    needs_translation(text)
-                    for text in (
-                        dish["name"],
-                        *dish["ingredients"],
-                        *dish["steps"],
-                    )
+                dish = {key: check[key] for key in ("name", "ingredients", "steps")}
+                dish.update(
+                    portion_quote=None,
+                    nutrition_quote=None,
+                    source={
+                        key: document[key]
+                        for key in ("file_id", "chunk_id", "kb_id", "filename", "file_hash", "chunks_hash")
+                    },
                 )
-                else "not_required"
-            )
-            if display is not None:
-                check["display_zh"] = display
+                display = await cached_chinese_display(session, dish)
+                check["translation_status"] = (
+                    "ready"
+                    if display is not None
+                    else "required"
+                    if any(
+                        needs_translation(text)
+                        for text in (
+                            dish["name"],
+                            *dish["ingredients"],
+                            *dish["steps"],
+                        )
+                    )
+                    else "not_required"
+                )
+                if display is not None:
+                    check["display_zh"] = display
         return {
             "recipe_option": "r" + input_fingerprint([run.id, document["file_id"], document["chunk_id"]])[:16],
             **document,
@@ -815,7 +818,7 @@ def checked_reference_meals(
             if reference_restriction_conflict(doc["content"], dish_restrictions):
                 raise HealthVisionError("reference_restriction_conflict", "所选菜谱含已明确填写的过敏或忌口食材", 422)
             require_reference_recipe_evidence(doc["content"], parsed, dish_rules)
-            if require_translation:
+            if require_translation and not str(dish.file_id).startswith(CATALOG_PREFIX):
                 try:
                     checked_chinese_display(
                         dish.model_dump(exclude={"display_zh"}),

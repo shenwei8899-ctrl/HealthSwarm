@@ -199,12 +199,15 @@ def generate_reference_day(context, tier, previous, seed, catalog, *, cost_cache
     translations_by_key = context.get("translations_by_key")
     eligible_docs = context["documents"]
     if translations_by_key is not None:
+        from yuxi.services.reference_catalog_recipe import CATALOG_PREFIX
+
         filtered_docs = []
         for doc in eligible_docs:
             parsed = doc.get("parsed")
             if parsed is None or parsed.review_sections:
                 continue
-            if any(needs_translation(t) for t in (parsed.name, *parsed.ingredients, *parsed.steps)):
+            is_catalog = str((doc.get("source") or {}).get("file_id") or "").startswith(CATALOG_PREFIX)
+            if not is_catalog and any(needs_translation(t) for t in (parsed.name, *parsed.ingredients, *parsed.steps)):
                 tkey = translation_key(
                     {
                         "name": parsed.name,

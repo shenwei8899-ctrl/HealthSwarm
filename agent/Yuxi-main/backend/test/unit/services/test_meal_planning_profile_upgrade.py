@@ -911,3 +911,125 @@ def test_reference_menu_options_prefers_no_cross_meal_duplicate_vegetable():
         if profiles[dish["file_id"]]["dish_role"] == "vegetable"
     ]
     assert len(veg_mains) == len(set(veg_mains)), f"Expected distinct veg across meals, got {veg_mains}"
+
+
+@pytest.mark.asyncio
+async def test_pg_catalog_dishes_with_latin_words_skip_english_translation_guard():
+    from yuxi.services.recipe_translation_service import attach_chinese_display, checked_chinese_display
+    from yuxi.services.reference_meal_plan_service import checked_reference_meals
+    from yuxi.services.reference_meal_plan_types import ReferenceMeal
+
+    biang_content = "# biangbiang面\n## 食材\n- 宽面条 200克\n- 油泼辣子 15克\n## 做法\n- 水开下锅煮熟拌匀。"
+    q_content = "# 柠檬鸡爪\n## 食材\n- 鸡爪 300克\n- 柠檬 1个\n## 做法\n- 捞出立刻浸冰水 15 分钟，让鸡爪更Q弹。"
+    en_content = "# Chicken Salad\n## 食材\n- chicken breast 200g\n## 做法\n- toss with lemon juice."
+
+    biang_dish = {
+        "file_id": "pg:shan-2",
+        "chunk_id": CATALOG_SOURCE,
+        "name": "biangbiang面",
+        "ingredients": ["宽面条 200克", "油泼辣子 15克"],
+        "steps": ["水开下锅煮熟拌匀。"],
+        "portion_quote": None,
+        "nutrition_quote": None,
+        "source": {
+            "file_id": "pg:shan-2",
+            "chunk_id": CATALOG_SOURCE,
+            "kb_id": CATALOG_SOURCE,
+            "filename": "biangbiang面.md",
+            "file_hash": "h1",
+            "chunks_hash": "c1",
+        },
+    }
+    q_dish = {
+        "file_id": "pg:lemon-chicken-feet",
+        "chunk_id": CATALOG_SOURCE,
+        "name": "柠檬鸡爪",
+        "ingredients": ["鸡爪 300克", "柠檬 1个"],
+        "steps": ["捞出立刻浸冰水 15 分钟，让鸡爪更Q弹。"],
+        "portion_quote": None,
+        "nutrition_quote": None,
+        "source": {
+            "file_id": "pg:lemon-chicken-feet",
+            "chunk_id": CATALOG_SOURCE,
+            "kb_id": CATALOG_SOURCE,
+            "filename": "柠檬鸡爪.md",
+            "file_hash": "h2",
+            "chunks_hash": "c2",
+        },
+    }
+    en_dish = {
+        "file_id": "kb-en-1",
+        "chunk_id": "chunk-1",
+        "name": "Chicken Salad",
+        "ingredients": ["chicken breast 200g"],
+        "steps": ["toss with lemon juice."],
+        "portion_quote": None,
+        "nutrition_quote": None,
+        "source": {
+            "file_id": "kb-en-1",
+            "chunk_id": "chunk-1",
+            "kb_id": "kb_legacy",
+            "filename": "salad.md",
+            "file_hash": "h3",
+            "chunks_hash": "c3",
+        },
+    }
+
+    # 1. checked_chinese_display 放行 pg: 原生中文菜谱，继续严格拦截旧英文知识库菜谱
+    assert checked_chinese_display(biang_dish, None)["name"] == "biangbiang面"
+    assert checked_chinese_display(q_dish, None)["name"] == "柠檬鸡爪"
+    with pytest.raises(HealthVisionError, match="英文菜谱缺少中文译文"):
+        checked_chinese_display(en_dish, None)
+
+    # 2. checked_reference_meals 在 require_translation=True 下放行 pg: biangbiang面 & Q弹
+    docs = {
+        ("pg:shan-2", CATALOG_SOURCE): {**biang_dish["source"], "content": biang_content},
+        ("pg:lemon-chicken-feet", CATALOG_SOURCE): {**q_dish["source"], "content": q_content},
+        ("kb-en-1", "chunk-1"): {**en_dish["source"], "content": en_content},
+    }
+    members = [{"id": "m1", "name": "成员A"}]
+    meal = ReferenceMeal.model_validate(
+        {
+            "meal_type": "lunch",
+            "dishes": [
+                {
+                    "file_id": "pg:shan-2",
+                    "chunk_id": CATALOG_SOURCE,
+                    "name": "biangbiang面",
+                    "ingredients": ["宽面条 200克", "油泼辣子 15克"],
+                    "steps": ["水开下锅煮熟拌匀。"],
+                },
+                {
+                    "file_id": "pg:lemon-chicken-feet",
+                    "chunk_id": CATALOG_SOURCE,
+                    "name": "柠檬鸡爪",
+                    "ingredients": ["鸡爪 300克", "柠檬 1个"],
+                    "steps": ["捞出立刻浸冰水 15 分钟，让鸡爪更Q弹。"],
+                },
+            ],
+        }
+    )
+    checked = checked_reference_meals(SimpleNamespace(meals=[meal]), docs, members, require_translation=True)
+    assert [d["name"] for d in checked[0]["dishes"]] == ["biangbiang面", "柠檬鸡爪"]
+
+    # 旧英文知识库菜谱无 display_zh 仍被拦截
+    bad_meal = ReferenceMeal.model_validate(
+        {
+            "meal_type": "lunch",
+            "dishes": [
+                {
+                    "file_id": "kb-en-1",
+                    "chunk_id": "chunk-1",
+                    "name": "Chicken Salad",
+                    "ingredients": ["chicken breast 200g"],
+                    "steps": ["toss with lemon juice."],
+                }
+            ],
+        }
+    )
+    with pytest.raises(HealthVisionError, match="英文菜谱缺少中文译文"):
+        checked_reference_meals(SimpleNamespace(meals=[bad_meal]), docs, members, require_translation=True)
+
+    # 3. attach_chinese_display 对 pg: 菜谱不查库也不标 missing
+    attached = await attach_chinese_display(None, {"meal_type": "lunch", "dishes": [biang_dish, q_dish]})
+    assert all("translation_status" not in d for d in attached["dishes"])
