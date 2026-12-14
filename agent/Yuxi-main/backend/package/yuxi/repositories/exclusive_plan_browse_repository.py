@@ -18,7 +18,7 @@ class ExclusivePlanBrowseRepository:
 
     async def header(self, gid, tier):
         """仅投影目录、来源身份与内容摘要，不返回原谱和商品目录。"""
-        await ExclusivePlanRepository(self.session, self.uid, self.fid).context()
+        await ExclusivePlanRepository(self.session, self.uid, self.fid).context(lock_family=False)
         result = await self.session.execute(
             text("""
             SELECT id, status, policy, selection, basis_hash, sources,
@@ -67,7 +67,7 @@ class ExclusivePlanBrowseRepository:
 
     async def summary(self, gid=None):
         """列表只投影三档已存小计，不加载菜单原文或商品目录。"""
-        await ExclusivePlanRepository(self.session, self.uid, self.fid).context()
+        await ExclusivePlanRepository(self.session, self.uid, self.fid).context(lock_family=False)
         result = await self.session.execute(
             text("""
             SELECT id, status, policy, selection, basis_hash, updated_at, sources,

@@ -1,3 +1,4 @@
+import asyncio
 import inspect
 from collections.abc import Callable
 from contextlib import asynccontextmanager
@@ -5,6 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from yuxi.agents.mcp.service import ensure_builtin_mcp_servers_in_db
 from yuxi.models.providers.service import ensure_builtin_model_providers_in_db
+from yuxi.services.daily_commerce_service import close_commerce_client, warm_catalog_snapshot_safe
 from yuxi.services.run_queue_service import close_queue_clients, get_redis_client
 from yuxi.storage.postgres.manager import pg_manager
 from yuxi.utils import logger
@@ -210,11 +212,20 @@ async def lifespan(app: FastAPI):
 
     app.state.startup_complete = False
     app.state.startup_components = {}
+    warmup_task: asyncio.Task | None = None
     try:
         await _startup(app)
+        warmup_task = asyncio.create_task(warm_catalog_snapshot_safe())
         yield
     finally:
         app.state.startup_complete = False
+        if warmup_task is not None and not warmup_task.done():
+            warmup_task.cancel()
+            try:
+                await warmup_task
+            except asyncio.CancelledError:
+                pass
+        await _shutdown_component("commerce_client", close_commerce_client)
         await _shutdown_component("sandbox_provider", shutdown_sandbox_provider)
         await _shutdown_component("queue_clients", close_queue_clients)
         await _shutdown_component("neo4j", _close_neo4j_connection)

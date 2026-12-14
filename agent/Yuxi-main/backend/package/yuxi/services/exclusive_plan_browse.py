@@ -44,6 +44,7 @@ async def read_plan_summary(uid, fid, gid=None):
                 day=date.fromisoformat(row["selection"]["plan_date"]),
                 start_date=row["selection"]["plan_date"],
                 load_documents=False,
+                lock_family=False,
             )
             from yuxi.services.diet_stage_plan_history import historical_goal_context
 
@@ -238,6 +239,7 @@ async def browse_context(session, uid, fid, gid, tier):
             day=date.fromisoformat(header["selection"]["plan_date"]),
             start_date=header["selection"]["plan_date"],
             load_documents=False,
+            lock_family=False,
         )
     except HealthVisionError as error:
         if error.status in (409, 410, 422):

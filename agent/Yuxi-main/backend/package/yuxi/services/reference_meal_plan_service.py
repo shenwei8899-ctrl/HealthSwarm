@@ -76,10 +76,12 @@ def reference_binding(binding):
     return isinstance(selection, dict) and selection.get("mode") == "reference"
 
 
-async def reference_context_in_session(session, uid, anchor, selection, *, include_age_bands=True, use_catalog=False):
+async def reference_context_in_session(
+    session, uid, anchor, selection, *, include_age_bands=True, use_catalog=False, lock_family=None
+):
     """核对每位成员的当前资料、字段范围及独立配餐用途同意。"""
     selected = ReferenceSelection.model_validate(selection)
-    family, _ = await FamilyService(session, uid).context(str(selected.family_id))
+    family, _ = await FamilyService(session, uid).context(str(selected.family_id), lock=lock_family)
     health, repo = HealthVisionRepository(session), FamilyRepository(session)
     config = await health_vision_service.configuration(session)
     model = config["meal_plan"]
@@ -157,7 +159,9 @@ async def reference_context_in_session(session, uid, anchor, selection, *, inclu
     }
 
 
-async def bound_reference_context(session, uid, binding, *, include_age_bands=True, history_view=False):
+async def bound_reference_context(
+    session, uid, binding, *, include_age_bands=True, history_view=False, lock_family=None
+):
     """资料变化后使旧线程失效，不能继续沿用旧成员快照。"""
     if not reference_binding(binding):
         raise HealthVisionError("reference_mode_required", "当前线程不是日常参考餐单模式", 409)
@@ -169,6 +173,7 @@ async def bound_reference_context(session, uid, binding, *, include_age_bands=Tr
         fixed["selection"],
         include_age_bands=include_age_bands,
         use_catalog=fixed.get("use_catalog", False),
+        lock_family=lock_family,
     )
     if not history_view and input_fingerprint(result["sources"]) != fixed["source_hash"]:
         raise ReferencePlanSourceChanged("成员资料或知识库绑定已更新，请重新生成参考餐单", result["selection"])
@@ -937,10 +942,9 @@ def reference_recipe_media(content, steps, source=None):
     return result
 
 
-async def reference_meal_media(session, meal):
-    """给已授权且哈希一致的历史菜谱补充展示媒体，不改保存回执。"""
+async def reference_meal_db_media(session, meal):
+    """在数据库事务内补齐原谱与中文译文，不发起对象存储网络请求。"""
     import copy
-    from yuxi.services.reference_recipe_presentation import generated_recipe_image
 
     from yuxi.services.reference_catalog_recipe import catalog_cover_display
 
@@ -953,14 +957,42 @@ async def reference_meal_media(session, meal):
         if any(doc[k] != dish["source"][k] for k in ("kb_id", "file_hash", "chunks_hash")):
             raise HealthVisionError("source_invalidated", "菜谱来源已变化，请重新读取", 410)
         dish.update(reference_recipe_media(doc["content"], dish["steps"], doc))
-        dish.update(await generated_recipe_image(dish))
     from yuxi.services.recipe_translation_service import attach_chinese_display
 
     return await attach_chinese_display(session, result)
 
 
-async def reference_plan_display(session, plan, *, history_view=False):
-    """业务回执校验后附加展示内容，不改写快照及工具完成结果。"""
+async def attach_reference_meal_images(meal):
+    """在数据库事务外探测已生成的公共菜品图，不占用数据库连接或行锁。"""
+    from yuxi.services.reference_recipe_presentation import generated_recipe_image
+
+    for dish in meal.get("dishes", []):
+        if dish.get("recipe_id"):
+            continue
+        dish.update(await generated_recipe_image(dish))
+    return meal
+
+
+async def _reference_meal_media_impl(session, meal):
+    """给已授权且哈希一致的历史菜谱补充展示媒体，不改保存回执。"""
+    result = await reference_meal_db_media(session, meal)
+    return await attach_reference_meal_images(result)
+
+
+reference_meal_media = _reference_meal_media_impl
+
+
+async def validate_reference_commerce(payload):
+    """在数据库事务外核对参考餐单引用的商城商品和库存事实。"""
+    food_restrictions = payload.get("food_restrictions", [])
+    if food_restrictions and payload.get("product_matches"):
+        await current_reference_products(payload["product_matches"], food_restrictions)
+    if payload.get("purchase_items"):
+        await current_reference_items(payload["purchase_items"])
+
+
+async def reference_plan_db_media(session, plan, *, history_view=False):
+    """在数据库事务内完成展示所需的原谱和译文准备，不调用商城或对象存储。"""
     import copy
 
     result = copy.deepcopy(plan)
@@ -972,7 +1004,17 @@ async def reference_plan_display(session, plan, *, history_view=False):
                 dish.update(catalog_cover_display(dish))
         result.pop("purchase_validation_version", None)
         result.update(history_read_only=True, purchase_ready=False)
-        return result
+        return result, False
+    use_custom_media = reference_meal_media is not _reference_meal_media_impl
+    if use_custom_media:
+        result["meals"] = [await reference_meal_media(session, meal) for meal in result["meals"]]
+    else:
+        result["meals"] = [await reference_meal_db_media(session, meal) for meal in result["meals"]]
+    return result, not use_custom_media
+
+
+async def finalize_reference_plan_display(result, *, needs_images=True):
+    """在数据库事务外补齐商品投影与对象存储菜谱图。"""
     from yuxi.services.reference_recipe_presentation import attach_recipe_products
 
     if result.get("product_matches"):
@@ -987,12 +1029,23 @@ async def reference_plan_display(session, plan, *, history_view=False):
             for item in result.get("purchase_items", [])
         ]
         display_products = result.get("purchase_items", [])
-    result["meals"] = [
-        attach_recipe_products(await reference_meal_media(session, meal), display_products) for meal in result["meals"]
-    ]
+    meals = []
+    for meal in result["meals"]:
+        if needs_images:
+            meal = await attach_reference_meal_images(meal)
+        meals.append(attach_recipe_products(meal, display_products))
+    result["meals"] = meals
     # 客户端用它识别可展示的校验结果，包括所有食材均需自行购买的餐单。
     result["purchase_validation_version"] = 1
     return result
+
+
+async def reference_plan_display(session, plan, *, history_view=False):
+    """业务回执校验后附加展示内容，不改写快照及工具完成结果。"""
+    result, needs_images = await reference_plan_db_media(session, plan, history_view=history_view)
+    if history_view:
+        return result
+    return await finalize_reference_plan_display(result, needs_images=needs_images)
 
 
 async def current_reference_products(items, food_restrictions=()):
@@ -1435,12 +1488,16 @@ def skus_for_stocked_products(skus):
     return [sku for sku in skus if str(sku.get("product_id") or sku["sku_id"]).strip() in stocked_ids]
 
 
-async def reference_result_in_session(session, run, binding, preview_id, *, history_view=False):
+async def reference_result_in_session(
+    session, run, binding, preview_id, *, history_view=False, lock_family=None, validate_commerce=True
+):
     """发布及历史读取均重验原 Run、当前档案和每份原文。"""
     from yuxi.services.health_memory_context_service import validate_memory_publication
 
     await validate_memory_publication(session, run, binding=binding, history_view=history_view)
-    current = await bound_reference_context(session, run.uid, binding, history_view=history_view)
+    current = await bound_reference_context(
+        session, run.uid, binding, history_view=history_view, lock_family=lock_family
+    )
     row = await session.get(HealthInitialPlanPreview, str(preview_id))
     if (
         row is None
@@ -1504,7 +1561,7 @@ async def reference_result_in_session(session, run, binding, preview_id, *, hist
             require_reference_recipe_evidence(doc["content"], parse_reference_recipe(doc["content"]), dish_rules)
         if reference_restriction_conflict(doc["content"], dish_restrictions):
             raise HealthVisionError("reference_restriction_conflict", "参考餐单含当前明确限制的食材或成分", 422)
-    if food_restrictions and row.snapshot.get("product_matches"):
+    if validate_commerce and food_restrictions and row.snapshot.get("product_matches"):
         await current_reference_products(row.snapshot["product_matches"], food_restrictions)
     restrictions = reference_member_restrictions(current["members"], food_restrictions) + memory_restrictions
     product_materials = [reference_product_composition(product) for product in row.snapshot.get("product_matches", [])]
@@ -1514,7 +1571,7 @@ async def reference_result_in_session(session, run, binding, preview_id, *, hist
     ]:
         if reference_restriction_conflict(material, restrictions):
             raise HealthVisionError("reference_restriction_conflict", "参考餐单含当前明确限制的食材或成分", 422)
-    if row.snapshot.get("purchase_items"):
+    if validate_commerce and row.snapshot.get("purchase_items"):
         await current_reference_items(row.snapshot["purchase_items"])
     return {"preview_id": row.id, **row.snapshot}
 
@@ -1576,9 +1633,13 @@ def reference_restriction_conflict(content, restrictions):
     return text_restriction_conflict(content, restrictions)
 
 
-async def reference_answer_in_session(session, run, binding, answer, *, history_view=False):
+async def reference_answer_in_session(
+    session, run, binding, answer, *, history_view=False, lock_family=None, validate_commerce=True
+):
     """模型最终只选择同 Run 的持久回执或提出补充问题。"""
-    current = await bound_reference_context(session, run.uid, binding, history_view=history_view)
+    current = await bound_reference_context(
+        session, run.uid, binding, history_view=history_view, lock_family=lock_family
+    )
     if answer.candidate_meals:
         from yuxi.services.health_memory_context_service import memory_restrictions_for_plan
 
@@ -1613,14 +1674,24 @@ async def reference_answer_in_session(session, run, binding, answer, *, history_
             ):
                 raise HealthVisionError("reference_save_correction_exhausted", REFERENCE_TERMINAL_SAVE_MESSAGE, 422)
         return {"status": "needs_input", "questions": answer.questions}
-    result = await reference_result_in_session(session, run, binding, answer.preview_id, history_view=history_view)
+    result = await reference_result_in_session(
+        session,
+        run,
+        binding,
+        answer.preview_id,
+        history_view=history_view,
+        lock_family=lock_family,
+        validate_commerce=validate_commerce,
+    )
     receipts = await tool_payloads(session, run, "save_reference_meal_plan")
     if result not in receipts:
         raise HealthVisionError("reference_receipt_invalid", "当前运行缺少保存参考餐单的完成回执", 409)
     return result
 
 
-async def validate_reference_publication(session, run, binding, content, *, history_view=False):
+async def validate_reference_publication(
+    session, run, binding, content, *, history_view=False, lock_family=None, validate_commerce=True
+):
     """最终发布不允许模型改写来源、营养缺失或专业状态。"""
     from yuxi.services.health_meal_plan_types import PlannerAnswer
 
@@ -1630,7 +1701,15 @@ async def validate_reference_publication(session, run, binding, content, *, hist
         questions=payload.get("questions", []),
         candidate_meals=payload.get("candidate_selection", []),
     )
-    current = await reference_answer_in_session(session, run, binding, answer, history_view=history_view)
+    current = await reference_answer_in_session(
+        session,
+        run,
+        binding,
+        answer,
+        history_view=history_view,
+        lock_family=lock_family,
+        validate_commerce=validate_commerce,
+    )
     if current != payload:
         raise HealthVisionError("source_invalidated", "参考餐单最终内容与当前回执不一致", 410)
 
@@ -1706,7 +1785,9 @@ async def validate_reference_tool_payload(session, context, binding, message):
         raise HealthVisionError("source_invalidated", "参考餐单工具回执无法解析", 410) from None
 
 
-async def read_reference_plan_in_session(session, uid, preview_id, *, history_view=False):
+async def read_reference_plan_in_session(
+    session, uid, preview_id, *, history_view=False, lock_family=None, validate_commerce=True
+):
     """只公开当前账号已完成 Run 的参考结果，沿用发布校验。"""
     row = await session.get(HealthInitialPlanPreview, str(preview_id))
     if row is None or row.actor_uid != uid or row.selection.get("mode") != "reference":
@@ -1736,7 +1817,15 @@ async def read_reference_plan_in_session(session, uid, preview_id, *, history_vi
             session, uid, run.conversation_thread_id, expected=run.input_payload["health_processing"]
         )
     message = await HealthTaskRepository(session).final_message(run)
-    await validate_reference_publication(session, run, binding, message.content, history_view=history_view)
+    await validate_reference_publication(
+        session,
+        run,
+        binding,
+        message.content,
+        history_view=history_view,
+        lock_family=lock_family,
+        validate_commerce=validate_commerce,
+    )
     payload = json.loads(message.content)
     if payload.get("preview_id") != str(preview_id):
         raise HealthVisionError("reference_receipt_invalid", "该参考结果未被当前运行最终采用", 409)
@@ -1746,8 +1835,12 @@ async def read_reference_plan_in_session(session, uid, preview_id, *, history_vi
 async def read_reference_plan(uid, preview_id):
     """私有读取不启动模型、任务或采购写入。"""
     async with pg_manager.get_async_session_context() as session:
-        _, payload = await read_reference_plan_in_session(session, uid, preview_id)
-        return await reference_plan_display(session, payload)
+        _, payload = await read_reference_plan_in_session(
+            session, uid, preview_id, lock_family=False, validate_commerce=False
+        )
+        prepared, needs_images = await reference_plan_db_media(session, payload)
+    await validate_reference_commerce(payload)
+    return await finalize_reference_plan_display(prepared, needs_images=needs_images)
 
 
 async def validate_reference_history(session, binding, *, allow_stale_results=False, history_view=False):
@@ -1815,8 +1908,16 @@ async def current_reference_plan(uid, family_id, plan_date):
     from yuxi.storage.postgres.models_business import AgentRun
     from yuxi.repositories.health_task_repository import HealthTaskRepository
 
+    stale_codes = {
+        "reference_product_changed",
+        "reference_source_unavailable",
+        "source_invalidated",
+        "reference_restriction_conflict",
+        "reference_restriction_unverified",
+    }
+    candidate = None
     async with pg_manager.get_async_session_context() as session:
-        await FamilyService(session, uid).context(family_id)
+        await FamilyService(session, uid).context(family_id, lock=False)
         runs = (
             (
                 await session.scalars(
@@ -1840,21 +1941,28 @@ async def current_reference_plan(uid, family_id, plan_date):
             selected = json.loads(message.content).get("preview_id")
             if selected:
                 try:
-                    _, payload = await read_reference_plan_in_session(session, uid, selected)
+                    _, payload = await read_reference_plan_in_session(
+                        session, uid, selected, lock_family=False, validate_commerce=False
+                    )
                 except HealthVisionError as error:
-                    if error.code in {
-                        "reference_product_changed",
-                        "reference_source_unavailable",
-                        "source_invalidated",
-                        "reference_restriction_conflict",
-                        "reference_restriction_unverified",
-                    }:
+                    if error.code in stale_codes:
                         return {"status": "needs_regeneration", "scope": "daily_reference"}
                     if error.code != "reference_chain_unverified":
                         raise
                     continue
-                return await reference_plan_display(session, payload)
+                prepared, needs_images = await reference_plan_db_media(session, payload)
+                candidate = (payload, prepared, needs_images)
+                break
+    if candidate is None:
         return {"status": "absent", "scope": "daily_reference"}
+    payload, prepared, needs_images = candidate
+    try:
+        await validate_reference_commerce(payload)
+        return await finalize_reference_plan_display(prepared, needs_images=needs_images)
+    except HealthVisionError as error:
+        if error.code in stale_codes:
+            return {"status": "needs_regeneration", "scope": "daily_reference"}
+        raise
 
 
 def select_reference_purchase_items(plan, meal_types):

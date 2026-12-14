@@ -149,9 +149,9 @@ class FamilyService:
         self.db, self.uid = db, str(uid)
         self.repo = FamilyRepository(db)
 
-    async def context(self, fid, mid=None, *, include_inactive=False):
+    async def context(self, fid, mid=None, *, include_inactive=False, lock=None):
         """获取可访问家庭和严格属于该家庭的成员。"""
-        family = await self.repo.get_family(fid, self.uid, include_inactive=include_inactive)
+        family = await self.repo.get_family(fid, self.uid, include_inactive=include_inactive, lock=lock)
         if family is None:
             raise HTTPException(404, "家庭不存在或不可访问")
         actor = await self.repo.subject_member(fid, self.uid)

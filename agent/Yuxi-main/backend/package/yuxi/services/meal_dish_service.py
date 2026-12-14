@@ -255,14 +255,16 @@ async def validate_selection_purchase(source):
     }
 
 
-async def selected_source(session, uid, family_id, ref, meal_type):
+async def selected_source(session, uid, family_id, ref, meal_type, *, lock_family=None, defer_external=None):
     """用户选菜只存原引用；读取时重新装配单餐内容。"""
     if not ref.get("dish_sources") or not ref.get("member_ids"):
         raise HealthVisionError("dish_source_invalid", "本餐菜品来源不完整，请重新读取", 409)
     dishes, member_notes, owners = [], {}, set()
     expected = set(ref["member_ids"])
     for origin in ref["dish_sources"]:
-        dish, original, members, source = await read_origin(session, uid, family_id, origin)
+        dish, original, members, source = await read_origin(
+            session, uid, family_id, origin, lock_family=lock_family, defer_external=defer_external
+        )
         owners.add(source.get("source_owner"))
         if {m["id"] for m in members} != expected:
             raise HealthVisionError("dish_members_changed", "就餐成员已有变化，请重新读取餐单", 409)
@@ -286,7 +288,7 @@ async def selected_source(session, uid, family_id, ref, meal_type):
     return {"meals": [meal], "members": members, "source_owner": next(iter(owners)) if len(owners) == 1 else None}
 
 
-async def read_origin(session, uid, family_id, origin):
+async def read_origin(session, uid, family_id, origin, *, lock_family=None, defer_external=None):
     """每次回读原业务来源的权限、版本和菜谱内容。"""
     from yuxi.services.daily_arrangement_service import authorize_sources, validate_daily_quality
     from yuxi.services.daily_meal_plan_service import read_published_reference_source
@@ -296,9 +298,18 @@ async def read_origin(session, uid, family_id, origin):
     if ref["kind"] == "replacement":
         from yuxi.services.daily_dish_swap_service import read_replacement
 
-        return await read_replacement(session, uid, family_id, origin)
+        return await read_replacement(
+            session, uid, family_id, origin, lock_family=lock_family, defer_external=defer_external
+        )
     if ref["kind"] == "reference":
-        run, source = await read_published_reference_source(session, family_id, origin["date"], ref["id"])
+        run, source = await read_published_reference_source(
+            session,
+            family_id,
+            origin["date"],
+            ref["id"],
+            lock_family=lock_family,
+            validate_commerce=defer_external is None,
+        )
         owner = run.uid
     elif ref["kind"] == "formal":
         from types import SimpleNamespace
@@ -312,12 +323,12 @@ async def read_origin(session, uid, family_id, origin):
             receipt = SimpleNamespace(
                 family_id=family_id, status="ready", selection={}, sources=frozen["sources"], snapshot=frozen["quality"]
             )
-            await authorize_sources(session, row.actor_uid, receipt, published=True)
+            await authorize_sources(session, row.actor_uid, receipt, published=True, lock_family=lock_family)
             source = {"meals": [frozen["meal"]]}
         else:
             if not row.snapshot or row.snapshot["version"] != ref["version"]:
                 raise HealthVisionError("dish_source_changed", "菜谱来源已变化，请重新打开餐单", 409)
-            await authorize_sources(session, row.actor_uid, row, published=True)
+            await authorize_sources(session, row.actor_uid, row, published=True, lock_family=lock_family)
             await validate_daily_quality(session, row.actor_uid, row.snapshot)
             source = row.snapshot
     else:
@@ -328,21 +339,54 @@ async def read_origin(session, uid, family_id, origin):
         raise HealthVisionError("dish_source_changed", "原餐单已没有这道菜，请重新读取", 409)
     members = meal.get("members", source.get("members", []))
     if ref["kind"] == "reference":
-        from yuxi.services.reference_meal_plan_service import (
-            reference_meal_media,
-            current_reference_products,
-            current_reference_items,
-            current_reference_display_item,
-        )
+        from yuxi.services import reference_meal_plan_service as reference
         from yuxi.services.reference_recipe_presentation import attach_recipe_products
 
-        decorated = await reference_meal_media(session, {"dishes": [dish]})
+        if defer_external is not None:
+            use_custom_media = reference.reference_meal_media is not reference._reference_meal_media_impl
+            decorated = (
+                await reference.reference_meal_media(session, {"dishes": [dish]})
+                if use_custom_media
+                else await reference.reference_meal_db_media(session, {"dishes": [dish]})
+            )
+            dish = copy.deepcopy(decorated["dishes"][0])
+            source_copy = copy.deepcopy(source)
+
+            async def _finish_reference_origin(
+                target=dish,
+                saved_source=source_copy,
+                needs_images=not use_custom_media,
+            ):
+                await reference.validate_reference_commerce(saved_source)
+                if needs_images:
+                    await reference.attach_reference_meal_images({"dishes": [target]})
+                if saved_source.get("product_matches"):
+                    products = await reference.current_reference_products(
+                        saved_source["product_matches"], saved_source.get("food_restrictions", [])
+                    )
+                else:
+                    current = await reference.current_reference_items(saved_source.get("purchase_items", []))
+                    products = [
+                        reference.current_reference_display_item(p, current[str(p["sku_id"])])
+                        for p in saved_source.get("purchase_items", [])
+                    ]
+                updated = attach_recipe_products({"dishes": [target]}, products)["dishes"][0]
+                target.clear()
+                target.update(updated)
+
+            defer_external.append(_finish_reference_origin)
+            return dish, meal, members, {**source, "source_owner": owner}
+
+        decorated = await reference.reference_meal_media(session, {"dishes": [dish]})
         if source.get("product_matches"):
-            products = await current_reference_products(source["product_matches"], source.get("food_restrictions", []))
+            products = await reference.current_reference_products(
+                source["product_matches"], source.get("food_restrictions", [])
+            )
         else:
-            current = await current_reference_items(source.get("purchase_items", []))
+            current = await reference.current_reference_items(source.get("purchase_items", []))
             products = [
-                current_reference_display_item(p, current[str(p["sku_id"])]) for p in source.get("purchase_items", [])
+                reference.current_reference_display_item(p, current[str(p["sku_id"])])
+                for p in source.get("purchase_items", [])
             ]
         decorated = attach_recipe_products(decorated, products)
         dish = decorated["dishes"][0]

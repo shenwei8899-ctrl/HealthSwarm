@@ -118,6 +118,8 @@ function workflow(options = {}) {
       },
       async acceptConsent() { calls.push({ action: 'consent' }) },
       pause() { generation++;publish({busy:false,loading:false,refreshing:false}) },
+      suspendStreams() { calls.push({ action: 'suspendStreams' }) },
+      resumeStreams() { calls.push({ action: 'resumeStreams' }) },
       async resume() { return !!(state.memberId&&state.taskType&&identity.token) },
       async refresh() { calls.push({ action: 'refresh' }) },
       invalidateThread() { publish({ invalidated: true, available: false, entry: null }) },
@@ -878,16 +880,85 @@ for(const edit of ['unchanged','new draft','edited then erased'])test(`creation 
  }finally{gate.resolve();p.dispose()}
 })
 
-test('hiding during conversation history restores an unsubmitted question and rejects the late send',async()=>{
+test('hiding during conversation history keeps preparing the send in background without failing or restoring draft',async()=>{
  const p=workflow({route:{}}),gate=deferred()
  try{
   await p.load();p.setSnapshot(async()=>{await gate.promise;return {messages:[],runs:[]}})
   const pending=p.askPrompt({text:'忙起来怎么规律吃饭？',action:'consultation'});await flush()
   assert.equal(p.question.value,'');p.hooks.hide()
-  assert.equal(p.question.value,'忙起来怎么规律吃饭？')
+  assert.equal(p.question.value,'')
+  assert.equal(p.messages.value[0].status,'sending')
+  assert.equal(p.calls.some(c=>c.action==='suspendStreams'),true)
   gate.resolve();await pending
-  assert.equal(p.messages.value[0].status,'failed');assert.equal(p.calls.filter(c=>c.action==='submit').length,0)
+  assert.equal(p.messages.value[0].status,'sent')
+  assert.equal(p.calls.filter(c=>c.action==='submit').length,1)
+  assert.equal(p.calls.some(c=>c.action==='toast'),false)
  }finally{gate.resolve();p.dispose()}
+})
+
+test('hiding during createEntry continues into submit in background and returning reconnects without duplicate bubbles',async()=>{
+ const gate=deferred(),p=workflow({route:{}})
+ try{
+  await p.load()
+  const originalCreate=p.flow.createEntry.bind(p.flow)
+  p.flow.createEntry=async()=>{await gate.promise;return originalCreate()}
+  const pending=p.askPrompt({text:'推荐清淡零食',action:'consultation'});await flush()
+  p.hooks.hide()
+  assert.equal(p.question.value,'')
+  assert.equal(p.messages.value[0].status,'sending')
+  gate.resolve();await pending
+  assert.equal(p.calls.filter(c=>c.action==='submit').length,1)
+  assert.equal(p.messages.value[0].status,'sent')
+  p.hooks.show();await flush();await flush()
+  assert.equal(p.returnVerified.value,true)
+  assert.equal(p.messages.value.filter(m=>m.role==='user'&&m.text==='推荐清淡零食').length,1)
+  assert.equal(p.calls.some(c=>c.action==='resumeStreams'),true)
+ }finally{gate.resolve();p.dispose()}
+})
+
+test('returning while background send is still preparing lets stopQuestion cancel it cleanly',async()=>{
+ const gate=deferred(),p=workflow({route:{}})
+ try{
+  await p.load()
+  const originalCreate=p.flow.createEntry.bind(p.flow)
+  p.flow.createEntry=async()=>{await gate.promise;return originalCreate()}
+  const pending=p.askPrompt({text:'还没建好线程的问题',action:'consultation'});await flush()
+  p.hooks.hide()
+  p.hooks.show();await flush()
+  assert.equal(p.preparingSend.value,true)
+  p.stopQuestion()
+  gate.resolve();await pending;await flush();await flush()
+  assert.equal(p.messages.value[0].status,'cancelled')
+  assert.equal(p.calls.filter(c=>c.action==='submit').length,0)
+  assert.equal(p.returnVerified.value,true)
+ }finally{gate.resolve();p.dispose()}
+})
+
+test('a genuine preparation failure while hidden still marks the bubble failed and restores draft without showing a toast',async()=>{
+ const gate=deferred(),p=workflow({route:{},intentResponse:async()=>{await gate.promise;throw new Error('后端分类失败')}})
+ try{
+  await p.load()
+  p.question.value='后台失败的问题'
+  const pending=p.sendQuestion();await flush()
+  p.hooks.hide()
+  gate.resolve();await pending
+  assert.equal(p.messages.value[0].status,'failed')
+  assert.equal(p.question.value,'后台失败的问题')
+  assert.equal(p.calls.some(c=>c.action==='toast'),false)
+  assert.equal(p.calls.filter(c=>c.action==='submit').length,0)
+ }finally{gate.resolve();p.dispose()}
+})
+
+test('unmounting while preparing aborts the background send and never submits',async()=>{
+ const gate=deferred(),p=workflow({route:{},intentResponse:async()=>{await gate.promise;return {route:'nutrition_consultation'}}})
+ try{
+  await p.load()
+  p.question.value='销毁页面时不该发送'
+  const pending=p.sendQuestion();await flush()
+  p.dispose()
+  gate.resolve();await pending
+  assert.equal(p.calls.filter(c=>c.action==='submit').length,0)
+ }finally{gate.resolve()}
 })
 
 test('an account change while preparing cannot republish the question or replace the new draft',async()=>{
@@ -1097,7 +1168,7 @@ test('unknown submission blocks new questions but allows idle retry of its origi
   }finally{p.dispose()}
 })
 
-for(const returnImmediately of [false,true])test(`leaving during the pre-submit scroll cancels the pending send${returnImmediately?' even after immediately returning':''}`,async()=>{
+for(const returnImmediately of [false,true])test(`leaving during the pre-submit scroll still finishes submitting in background${returnImmediately?' and coordinates with immediate return':''}`,async()=>{
   const reached=deferred(),scroll=deferred()
   let holdScroll=false
   const p=workflow({nextTick:async()=>{
@@ -1115,13 +1186,33 @@ for(const returnImmediately of [false,true])test(`leaving during the pre-submit 
     if(returnImmediately){
       p.hooks.show();await flush()
       assert.equal(p.entryReady.value,true)
-      assert.equal(p.chatBusy.value,false,'the returned page has finished checking its retained task')
     }
-    scroll.resolve();await pending
-    assert.equal(p.calls.filter(call=>call.action==='submit').length,0)
-    assert.equal(p.threads.get(threadId).messages.some(message=>message.text===text),false)
-    assert.equal(p.question.value,text,'an unsubmitted question remains available as a draft')
+    scroll.resolve();await pending;await flush();await flush()
+    assert.equal(p.calls.filter(call=>call.action==='submit').length,1)
+    assert.equal(p.threads.get(threadId).messages.some(message=>message.text===text),true)
+    assert.equal(p.question.value,'','a submitted question stays cleared')
+    if(returnImmediately){
+      assert.equal(p.returnVerified.value,true)
+      assert.equal(p.chatBusy.value,false)
+    }
   }finally{scroll.resolve();await pending;p.dispose()}
+})
+
+test('returning while background send is still awaiting chat-intent waits for it before finalizing return verification',async()=>{
+  const gate=deferred(),p=workflow({route:{},intentResponse:async()=>{await gate.promise;return {route:'nutrition_consultation'}}})
+  try{
+    await p.load()
+    p.question.value='秒回页面时的在途发送'
+    const pending=p.sendQuestion();await flush()
+    p.hooks.hide()
+    p.hooks.show();await flush()
+    assert.equal(p.returnVerified.value,false)
+    assert.equal(p.calls.filter(call=>call.action==='submit').length,0)
+    gate.resolve();await pending;await flush();await flush()
+    assert.equal(p.calls.filter(call=>call.action==='submit').length,1)
+    assert.equal(p.returnVerified.value,true)
+    assert.equal(p.chatBusy.value,false)
+  }finally{gate.resolve();p.dispose()}
 })
 
 test('typed regeneration uses the current version and preserves meals until completion', async () => {

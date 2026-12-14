@@ -45,10 +45,10 @@ from yuxi.utils.datetime_utils import utc_now_naive
 async def read_daily_arrangement(uid, fid, day):
     """当天重进只读已保存结果，尚未生成只返回状态。"""
     async with pg_manager.get_async_session_context() as db:
-        _, row = await DailyArrangementRepository(db, uid, fid).context(day)
+        _, row = await DailyArrangementRepository(db, uid, fid).context(day, lock_family=False)
         if row is None:
             return {"status": "absent", "date": day.isoformat()}
-        changed = await authorize_sources(db, uid, row, published=True, allow_changed=True)
+        changed = await authorize_sources(db, uid, row, published=True, allow_changed=True, lock_family=False)
         if changed:
             return {
                 "status": "stale",
@@ -545,20 +545,20 @@ async def daily_selection(db, uid, family, day, *, participation=None, allow_int
     }
 
 
-async def authorize_sources(db, uid, row, *, published=False, allow_changed=False):
+async def authorize_sources(db, uid, row, *, published=False, allow_changed=False, lock_family=None):
     """再次打开、恢复、详情都重验成员权限和真实档案版本。"""
     service = FamilyService(db, uid)
     sources = (
         row.selection.get("published_sources", row.sources) if published and row.status != "ready" else row.sources
     )
-    family, _ = await service.context(row.family_id)
+    family, _ = await service.context(row.family_id, lock=lock_family)
     previous_diners = sources.get("default_diners")
     # 旧来源未记录默认集合；逐餐参加者并集不能反推默认值，否则升级会抹去单餐调整。
     changed = previous_diners is not None and previous_diners != sorted(
         (family.settings or {}).get("default_diners", [])
     )
     for hid, source in sources["members"].items():
-        _, member = await service.context(row.family_id, source["id"])
+        _, member = await service.context(row.family_id, source["id"], lock=lock_family)
         for scope in ("ai_use", "profile_view", "diet_edit"):
             await HealthVisionRepository(db).authorize(hid, uid, scope)
         if member.version != source["version"]:

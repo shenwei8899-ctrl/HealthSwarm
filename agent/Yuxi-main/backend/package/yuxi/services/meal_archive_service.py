@@ -28,10 +28,12 @@ async def list_meal_archive(uid, family_id, *, before=None, limit=20):
         if not await archive_family_visible(session, uid, family_id):
             raise HTTPException(404, "家庭不存在或不可访问")
         rows = await archive_rows(session, uid, family_id, before=before, limit=limit)
-        return {
-            "plans": await archive_with_images(session, rows[:limit]),
-            "next_before": rows[limit - 1].plan_date.isoformat() if len(rows) > limit else None,
-        }
+        next_before = rows[limit - 1].plan_date.isoformat() if len(rows) > limit else None
+        plans, pending = await prepare_archive_images(session, rows[:limit])
+    return {
+        "plans": await resolve_archive_images(plans, pending),
+        "next_before": next_before,
+    }
 
 
 async def read_meal_archive(uid, family_id, day):
@@ -40,7 +42,8 @@ async def read_meal_archive(uid, family_id, day):
         row = await archive_row(session, uid, family_id, day)
         if row is None or not row.archive_meals:
             raise HealthVisionError("meal_archive_absent", "这一天还没有已生成的餐单", 404)
-        return (await archive_with_images(session, [row]))[0]
+        plans, pending = await prepare_archive_images(session, [row])
+    return (await resolve_archive_images(plans, pending))[0]
 
 
 def archive_response(row):
@@ -54,8 +57,8 @@ def archive_response(row):
     }
 
 
-async def archive_with_images(session, rows):
-    """给已授权的保存餐单补充现成图片，不生成图片或回写历史快照。"""
+async def prepare_archive_images(session, rows):
+    """在数据库事务内收集归档菜谱及待查询图片键，不发起对象存储网络请求。"""
     plans = [archive_response(row) for row in rows]
     needs_sources = any(
         not dish.get("recipe_image_key") for plan in plans for meal in plan["meals"] for dish in meal.get("dishes", [])
@@ -108,6 +111,11 @@ async def archive_with_images(session, rows):
                             key = recipe_image_key(originals[0])
                 if isinstance(key, str) and re.fullmatch(r"recipe-illustrations/gpt-v1/[0-9a-f]{64}\.webp", key):
                     pending.setdefault(key, []).append(dish)
+    return plans, pending
+
+
+async def resolve_archive_images(plans, pending):
+    """在数据库事务外并发探测公共图片缓存，不占用数据库连接或锁。"""
     semaphore = asyncio.Semaphore(6)
 
     async def attach(key, dishes):
@@ -132,3 +140,9 @@ async def archive_with_images(session, rows):
             for dish in meal.get("dishes", []):
                 dish.update(catalog_cover_display(dish))
     return plans
+
+
+async def archive_with_images(session, rows):
+    """给已授权的保存餐单补充现成图片，不生成图片或回写历史快照。"""
+    plans, pending = await prepare_archive_images(session, rows)
+    return await resolve_archive_images(plans, pending)

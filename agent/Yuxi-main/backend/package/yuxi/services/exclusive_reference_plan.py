@@ -70,16 +70,18 @@ PRICE_NOTICE = (
 )
 
 
-async def exclusive_reference_context(session, uid, fid, *, day=None, start_date=None, load_documents=True):
+async def exclusive_reference_context(
+    session, uid, fid, *, day=None, start_date=None, load_documents=True, lock_family=True
+):
     """复用今日餐单授权边界，展开年龄段、慢病、目标及双层食材限制。"""
-    family, _ = await FamilyService(session, uid).context(fid)
+    family, _ = await FamilyService(session, uid).context(fid, lock=lock_family)
     diners = sorted((family.settings or {}).get("default_diners", []))
     if not diners:
         raise HealthVisionError("reference_member_required", "请先选择家庭默认就餐成员", 422)
     anchor = await FamilyRepository(session).linked_health_member(fid, diners[0])
     selection = ReferenceSelection(family_id=fid, plan_date=day or date.today(), participant_ids=diners)
     current = await reference_context_in_session(
-        session, uid, anchor, selection.model_dump(mode="json"), include_age_bands=True
+        session, uid, anchor, selection.model_dump(mode="json"), include_age_bands=True, lock_family=lock_family
     )
     from yuxi.services.health_memory_context_service import account_plan_restrictions
 

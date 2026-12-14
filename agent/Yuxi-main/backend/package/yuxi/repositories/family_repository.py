@@ -1,5 +1,8 @@
 """家庭档案持久化与带身份范围的查询。"""
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 from sqlalchemy import and_, exists, func, or_, select, text
 from yuxi.storage.postgres.models_business import (
     FamilyArchive,
@@ -9,6 +12,18 @@ from yuxi.storage.postgres.models_business import (
     FamilyProfileRevision,
     User,
 )
+
+_read_only_family_scope: ContextVar[bool] = ContextVar("read_only_family_scope", default=False)
+
+
+@contextmanager
+def read_only_family_scope():
+    """在已审计的纯只读入口内跳过家庭排他行锁；显式 lock=True 仍强制加锁。"""
+    token = _read_only_family_scope.set(True)
+    try:
+        yield
+    finally:
+        _read_only_family_scope.reset(token)
 
 
 class FamilyRepository:
@@ -28,13 +43,13 @@ class FamilyRepository:
         """列出可访问家庭。"""
         return list((await self.db.scalars(self.visible_families(uid).order_by(FamilyArchive.created_at))).all())
 
-    async def get_family(self, fid, uid, *, include_inactive=False):
-        """锁定家庭，将授权撤回与受控读写串行化。"""
-        return await self.db.scalar(
-            self.visible_families(uid, include_inactive=include_inactive)
-            .where(FamilyArchive.id == fid)
-            .with_for_update()
-        )
+    async def get_family(self, fid, uid, *, include_inactive=False, lock=None):
+        """按场景决定是否锁定家庭；受控写入默认加排他行锁以与授权撤回串行化。"""
+        should_lock = (not _read_only_family_scope.get()) if lock is None else bool(lock)
+        query = self.visible_families(uid, include_inactive=include_inactive).where(FamilyArchive.id == fid)
+        if should_lock:
+            query = query.with_for_update()
+        return await self.db.scalar(query)
 
     async def owned_family(self, uid):
         """读取用户唯一管理的家庭。"""

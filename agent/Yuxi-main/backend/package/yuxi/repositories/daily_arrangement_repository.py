@@ -13,7 +13,7 @@ class DailyArrangementRepository:
         """绑定调用方事务。"""
         self.session, self.uid, self.fid = session, uid, fid
 
-    async def context(self, day, *, lock=False):
+    async def context(self, day, *, lock=False, lock_family=True):
         """并发首开和恢复按账号、家庭、日期串行。"""
         if lock:
             await self.session.execute(
@@ -21,7 +21,7 @@ class DailyArrangementRepository:
                 {"key": f"daily-arrangement:{self.uid}:{self.fid}:{day}"},
             )
         service = FamilyService(self.session, self.uid)
-        family, _ = await service.context(self.fid)
+        family, _ = await service.context(self.fid, lock=lock_family)
         row = await self.session.scalar(
             select(HealthDailyArrangement).where(
                 HealthDailyArrangement.actor_uid == self.uid,

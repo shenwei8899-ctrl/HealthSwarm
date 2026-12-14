@@ -14,14 +14,14 @@ class ExclusivePlanRepository:
         """使用调用方的事务。"""
         self.session, self.uid, self.fid = session, uid, fid
 
-    async def context(self, *, lock=False):
+    async def context(self, *, lock=False, lock_family=True):
         """序列化同一家庭的首次进入、重试和主动换一套。"""
         if lock:
             await self.session.execute(
                 text("SELECT pg_advisory_xact_lock(hashtextextended(:key, 0))"),
                 {"key": f"exclusive-plan:{self.uid}:{self.fid}"},
             )
-        family, _ = await FamilyService(self.session, self.uid).context(self.fid)
+        family, _ = await FamilyService(self.session, self.uid).context(self.fid, lock=lock_family)
         return family
 
     async def find(self, *, group_id=None, request_id=None, basis_hash=None, lock=False):

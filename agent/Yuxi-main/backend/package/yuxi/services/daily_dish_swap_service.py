@@ -27,16 +27,22 @@ def reset_swap_caches():
 
 async def swap_candidates(uid, family_id, day, version, *, meal_type=None, dish_key_filter=None):
     """一次回读全日或目标餐次候选，调用方按菜展示零至三张卡。"""
+    from yuxi.repositories.family_repository import read_only_family_scope
     from yuxi.services.reference_recipe_presentation import defer_recipe_images
 
-    with defer_recipe_images():
+    with defer_recipe_images(), read_only_family_scope():
         from yuxi.services.daily_meal_plan_service import read_current_plan
         from yuxi.storage.postgres.manager import pg_manager
 
         require_today(day)
         async with pg_manager.get_async_session_context() as session:
             plan = await read_current_plan(
-                uid, family_id, day, session=session, meal_type=meal_type, include_display=False
+                uid,
+                family_id,
+                day,
+                session=session,
+                meal_type=meal_type,
+                include_display=False,
             )
             require_version(plan, version)
             return {
@@ -44,7 +50,12 @@ async def swap_candidates(uid, family_id, day, version, *, meal_type=None, dish_
                 "version": version,
                 "needs_regeneration": plan.get("needs_regeneration", []),
                 "meals": await plan_candidates(
-                    session, uid, family_id, plan, meal_type=meal_type, dish_key_filter=dish_key_filter
+                    session,
+                    uid,
+                    family_id,
+                    plan,
+                    meal_type=meal_type,
+                    dish_key_filter=dish_key_filter,
                 ),
             }
 
@@ -128,15 +139,22 @@ async def replace_dish(uid, family_id, day, data):
             return result
 
 
-async def read_replacement(session, uid, family_id, origin):
+async def read_replacement(session, uid, family_id, origin, *, lock_family=None, defer_external=None):
     """回读时重验授权锚点、成员资料和新菜谱原文。"""
+    from yuxi.services import reference_meal_plan_service as reference
     from yuxi.services.reference_meal_plan_service import (
         recipe_document,
         reference_restriction_conflict,
         require_reference_recipe_evidence,
     )
-    _, _, members, _ = await read_origin(session, uid, family_id, origin["anchor"])
-    context, food_restrictions = await replacement_context(session, family_id, origin, members)
+    from yuxi.services.reference_recipe_presentation import attach_recipe_products
+
+    _, _, members, _ = await read_origin(
+        session, uid, family_id, origin["anchor"], lock_family=lock_family, defer_external=defer_external
+    )
+    context, food_restrictions = await replacement_context(
+        session, family_id, origin, members, lock_family=lock_family
+    )
     saved = origin["snapshot"]
     dish = copy.deepcopy(saved["dish"])
     doc = await recipe_document(session, dish["file_id"], dish["chunk_id"])
@@ -148,14 +166,40 @@ async def read_replacement(session, uid, family_id, origin):
         raise HealthVisionError("reference_restriction_conflict", "替换菜谱不符合当前成员限制", 422)
     if food_restrictions:
         require_reference_recipe_evidence(doc["content"], parsed, food_restrictions)
-    from yuxi.services.reference_meal_plan_service import current_reference_products, reference_meal_media
-    from yuxi.services.reference_recipe_presentation import attach_recipe_products
 
     meal = {"meal_type": origin["meal_type"], "dishes": [dish], "members": context["members"]}
     products = saved["product_matches"]
-    if food_restrictions and products:
-        products = await current_reference_products(products, food_restrictions)
-    meal = attach_recipe_products(await reference_meal_media(session, meal), products)
+    if defer_external is not None:
+        use_custom_media = reference.reference_meal_media is not reference._reference_meal_media_impl
+        meal = (
+            await reference.reference_meal_media(session, meal)
+            if use_custom_media
+            else await reference.reference_meal_db_media(session, meal)
+        )
+        target_dish = meal["dishes"][0]
+        saved_products = copy.deepcopy(products)
+        saved_restrictions = copy.deepcopy(food_restrictions)
+
+        async def _finish_replacement(
+            target=target_dish,
+            items=saved_products,
+            rules=saved_restrictions,
+            needs_images=not use_custom_media,
+        ):
+            resolved_products = items
+            if rules and items:
+                resolved_products = await reference.current_reference_products(items, rules)
+            if needs_images:
+                await reference.attach_reference_meal_images({"dishes": [target]})
+            updated = attach_recipe_products({"dishes": [target]}, resolved_products)["dishes"][0]
+            target.clear()
+            target.update(updated)
+
+        defer_external.append(_finish_replacement)
+    else:
+        if food_restrictions and products:
+            products = await reference.current_reference_products(products, food_restrictions)
+        meal = attach_recipe_products(await reference.reference_meal_media(session, meal), products)
     source = {
         "meals": [meal],
         "members": context["members"],
@@ -167,9 +211,11 @@ async def read_replacement(session, uid, family_id, origin):
     return meal["dishes"][0], meal, context["members"], source
 
 
-async def replacement_context(session, family_id, origin, members):
+async def replacement_context(session, family_id, origin, members, *, lock_family=None):
     """展示和采购共享替换菜当前成员资料及限制编码校验。"""
-    context = await meal_context(session, origin["actor_uid"], family_id, origin["date"], origin["meal_type"], members)
+    context = await meal_context(
+        session, origin["actor_uid"], family_id, origin["date"], origin["meal_type"], members, lock_family=lock_family
+    )
     saved = origin["snapshot"]
     if {"memory": {}, **context["sources"]} != {"memory": {}, **saved["context_sources"]}:
         raise HealthVisionError("dish_members_changed", "就餐成员资料已变化，请重新核对餐单", 409)
@@ -179,7 +225,7 @@ async def replacement_context(session, family_id, origin, members):
     return context, food_restrictions
 
 
-async def plan_candidates(session, uid, family_id, plan, *, meal_type=None, dish_key_filter=None):
+async def plan_candidates(session, uid, family_id, plan, *, meal_type=None, dish_key_filter=None, lock_family=None):
     """每餐只为真实参考菜寻找同类型替代，不更改其他菜的验重规则。"""
     from yuxi.repositories.reference_variety_repository import reference_history
     from yuxi.services.daily_commerce_service import current_product_catalog, group_catalog_products
@@ -225,7 +271,9 @@ async def plan_candidates(session, uid, family_id, plan, *, meal_type=None, dish
         if not any(a["source"]["kind"] == "reference" for a in anchors):
             result.append({"meal_type": meal["meal_type"], "dishes": []})
             continue
-        context = await meal_context(session, uid, family_id, plan["date"], meal["meal_type"], meal["members"])
+        context = await meal_context(
+            session, uid, family_id, plan["date"], meal["meal_type"], meal["members"], lock_family=lock_family
+        )
         food_restrictions = await resolve_reference_food_restrictions(context["members"])
         restrictions = reference_member_restrictions(context["members"], food_restrictions) + context.get(
             "memory_restrictions", []
@@ -611,7 +659,7 @@ def rank_candidates(
     return [candidate for _, candidate in sorted(ranked, key=lambda pair: pair[0])]
 
 
-async def meal_context(session, uid, family_id, day, meal_type, members):
+async def meal_context(session, uid, family_id, day, meal_type, members, *, lock_family=None):
     """只处理本餐实际成员，复用已有档案字段和配餐用途授权。"""
     from yuxi.repositories.family_repository import FamilyRepository
     from yuxi.services.reference_meal_plan_service import reference_context_in_session
@@ -629,6 +677,7 @@ async def meal_context(session, uid, family_id, day, meal_type, members):
             "participant_ids": [m["id"] for m in members],
             "meal_types": [meal_type],
         },
+        lock_family=lock_family,
     )
     memories = await account_plan_restrictions(session, uid, current)
     if memories:

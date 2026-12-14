@@ -130,7 +130,7 @@ async def read_exclusive_plan(uid, fid, group_id=None, *, tier=None, chinese_dis
     """读回同一任务；不因刷新、切档或返回重新生成。"""
     async with pg_manager.get_async_session_context() as session:
         repo = ExclusivePlanRepository(session, uid, fid)
-        await repo.context()
+        await repo.context(lock_family=False)
         row = await repo.find(group_id=group_id)
         if row is None:
             return {"status": "empty", "group_id": None, "plans": []}
@@ -155,6 +155,7 @@ async def read_exclusive_plan(uid, fid, group_id=None, *, tier=None, chinese_dis
             start_date=row.selection["plan_date"] if row.policy == PREVIEW_POLICY else None,
             allow_interpretation=True,
             load_documents=False,
+            lock_family=False,
         )
         from yuxi.services.diet_stage_plan_history import historical_goal_context
 
@@ -193,7 +194,16 @@ async def read_exclusive_plan(uid, fid, group_id=None, *, tier=None, chinese_dis
 
 
 async def exclusive_context(
-    session, uid, fid, policy, *, allow_interpretation=False, day=None, start_date=None, load_documents=True
+    session,
+    uid,
+    fid,
+    policy,
+    *,
+    allow_interpretation=False,
+    day=None,
+    start_date=None,
+    load_documents=True,
+    lock_family=True,
 ):
     """新版复用今日餐单依据，历史正式计划继续核对批准规则。"""
     if policy == PREVIEW_POLICY:
@@ -204,10 +214,11 @@ async def exclusive_context(
             day=day or datetime.now(ZoneInfo("Asia/Shanghai")).date(),
             start_date=start_date,
             load_documents=load_documents,
+            lock_family=lock_family,
         )
     from yuxi.services.daily_arrangement_service import daily_selection
 
-    family, _ = await FamilyService(session, uid).context(fid)
+    family, _ = await FamilyService(session, uid).context(fid, lock=lock_family)
     day = day or datetime.now(ZoneInfo("Asia/Shanghai")).date()
     selection, sources = await daily_selection(session, uid, family, day, allow_interpretation=allow_interpretation)
     anchor = sorted(sources["members"])[0]
@@ -230,7 +241,7 @@ async def exclusive_context(
                 "policy_version": config["policy_version"],
             },
         )
-        _, member = await FamilyService(session, uid).context(fid, source["id"])
+        _, member = await FamilyService(session, uid).context(fid, source["id"], lock=lock_family)
         projection = current["profiles"][hid]
         profiles[hid] = {
             "family_member_id": source["id"],

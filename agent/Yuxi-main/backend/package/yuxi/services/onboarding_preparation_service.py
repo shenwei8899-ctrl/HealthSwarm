@@ -197,7 +197,7 @@ async def read_onboarding_preparation(uid, fid, preparation_id=None):
 
     async with pg_manager.get_async_session_context() as db:
         service = FamilyService(db, uid)
-        family, _ = await service.context(fid)
+        family, _ = await service.context(fid, lock=False)
         row = (
             await require_preparation(db, uid, fid, preparation_id)
             if preparation_id
@@ -259,7 +259,7 @@ async def read_onboarding_preparation(uid, fid, preparation_id=None):
                 "error_code": error.code,
                 "message": error.message,
             }
-        _, daily = await DailyArrangementRepository(db, uid, fid).context(row.plan_date)
+        _, daily = await DailyArrangementRepository(db, uid, fid).context(row.plan_date, lock_family=False)
         if daily is None:
             return base
         phase = daily.selection.get("preparation_stage", "analyzing")

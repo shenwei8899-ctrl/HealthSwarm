@@ -728,3 +728,52 @@ test('quoted question recovery preserves its original passage and request instea
   assert.equal(posted[1].meta.reply_quote.text,'实际份量未知');
  }finally{h.flow.hide()}
 });
+
+test('suspendStreams keeps an in-flight createEntry and submit alive without opening background streams until resume',async()=>{
+ let releaseCreate,releasePost,subscribes=0
+ const h=fixture({
+  flow:{subscribe:()=>{subscribes++;return ()=>{}}},
+  send:async options=>{
+   if(options.path.endsWith('/task-entries'))return new Promise(resolve=>{releaseCreate=()=>resolve(fixtureBase(options))})
+   if(options.path==='/api/agent/runs')return new Promise(resolve=>{releasePost=()=>resolve(fixtureBase(options))})
+   if(options.path.endsWith('/tasks/'+requestId))return {data:{member_id:memberId,thread_id:threadId,request_id:requestId,task_type:taskType,agent_slug:'health-blood-glucose',request_status:'dispatched',execution_status:'running',run_id:'run-1'}}
+   return fixtureBase(options)
+  },
+ })
+ try{
+  await h.flow.open(memberId,taskType)
+  const creating=h.flow.createEntry()
+  h.flow.suspendStreams()
+  releaseCreate();await creating
+  assert.equal(h.flow.getState().entry?.thread_id,threadId)
+  const submitting=h.flow.submit('后台继续提交的问题')
+  releasePost();assert.equal(await submitting,true)
+  assert.equal(h.flow.getState().requestId,requestId)
+  assert.equal(h.flow.getState().submitUnknown,false)
+  assert.equal(h.flow.getState().status,'queued')
+  assert.equal(subscribes,0,'hidden page must not open SSE streams before resume')
+  assert.equal(h.scheduled.length,0,'hidden page must not start polling timers before resume')
+  assert.equal(await h.flow.resume(),true)
+  assert.equal(h.flow.getState().status,'running')
+  assert.equal(subscribes,1,'resume reconnects SSE stream once page is visible again')
+ }finally{h.flow.hide()}
+})
+
+test('suspendStreams still rejects an in-flight submit if the account changes while hidden',async()=>{
+ let releasePost
+ const h=fixture({
+  send:async options=>{
+   if(options.path==='/api/agent/runs')return new Promise(resolve=>{releasePost=()=>resolve(fixtureBase(options))})
+   return fixtureBase(options)
+  },
+ })
+ try{
+  await h.flow.open(memberId,taskType);await h.flow.createEntry()
+  const submitting=h.flow.submit('切号前的提问')
+  h.flow.suspendStreams()
+  h.setAccount({accountId:'other-account',householdId:'other-family',token:'synthetic-other'})
+  releasePost();await submitting
+  assert.equal(h.flow.getState().status,'提交中')
+  assert.equal(h.flow.getState().submitUnknown,true)
+ }finally{h.flow.hide()}
+})

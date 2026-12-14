@@ -28,7 +28,7 @@ async def read_miniapp_profile(uid, fid):
     """读取当前字段授权内的正式成员及默认就餐者。"""
     async with pg_manager.get_async_session_context() as db:
         service = FamilyService(db, uid)
-        family, _ = await service.context(fid)
+        family, _ = await service.context(fid, lock=False)
         return await profile_result(service, family)
 
 

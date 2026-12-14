@@ -22,6 +22,36 @@ _catalog_snapshot: dict | None = None
 _product_catalog_snapshot: dict | None = None
 _catalog_last_probe = 0.0
 _catalog_refresh_lock = asyncio.Lock()
+_commerce_client: httpx.AsyncClient | None = None
+_commerce_client_loop: asyncio.AbstractEventLoop | None = None
+
+
+def _get_commerce_client() -> httpx.AsyncClient:
+    """在同一事件循环内复用商城 HTTP 连接池，避免分页请求重复建连。"""
+    global _commerce_client, _commerce_client_loop
+    loop = asyncio.get_running_loop()
+    if _commerce_client is None or _commerce_client.is_closed or _commerce_client_loop is not loop:
+        _commerce_client = httpx.AsyncClient(timeout=15, follow_redirects=False)
+        _commerce_client_loop = loop
+    return _commerce_client
+
+
+async def close_commerce_client() -> None:
+    """进程关闭时释放共享商城 HTTP 客户端。"""
+    global _commerce_client, _commerce_client_loop
+    client = _commerce_client
+    _commerce_client = None
+    _commerce_client_loop = None
+    if client is not None and not client.is_closed:
+        await client.aclose()
+
+
+def commerce_configured() -> bool:
+    """检查商城集成基本环境变量是否已配置。"""
+    origin = (os.environ.get("HEALTH_COMMERCE_URL") or os.environ.get("HEALTH_COMMERCE_API_URL", "")).strip()
+    client_id = os.environ.get("HEALTH_COMMERCE_CLIENT_ID", "").strip()
+    secret = os.environ.get("HEALTH_COMMERCE_CLIENT_SECRET", "").strip()
+    return bool(origin and client_id and secret)
 
 
 async def commerce_request(method, path, payload=None, *, request_id=None):
@@ -63,8 +93,8 @@ async def commerce_request(method, path, payload=None, *, request_id=None):
     if request_id:
         headers["Idempotency-Key"] = request_id
     try:
-        async with httpx.AsyncClient(timeout=15, follow_redirects=False) as client:
-            response = await client.request(method, origin + path, content=body.encode(), headers=headers)
+        client = _get_commerce_client()
+        response = await client.request(method, origin + path, content=body.encode(), headers=headers)
         result = response.json()
     except (httpx.HTTPError, ValueError):
         raise HealthVisionError("commerce_unavailable", "食材服务暂时无法核对，正在保留原安排请求", 503) from None
@@ -76,10 +106,40 @@ async def commerce_request(method, path, payload=None, *, request_id=None):
 def reset_catalog_cache():
     """清空进程内目录快照；供进程生命周期和确定性测试使用。"""
     global _catalog_snapshot, _product_catalog_snapshot, _catalog_last_probe, _catalog_refresh_lock
+    global _commerce_client, _commerce_client_loop
     _catalog_snapshot = None
     _product_catalog_snapshot = None
     _catalog_last_probe = 0.0
     _catalog_refresh_lock = asyncio.Lock()
+    _commerce_client = None
+    _commerce_client_loop = None
+
+
+async def warm_catalog_snapshot():
+    """启动后预热商城全量目录缓存；未配置时静默跳过，不伪造目录数据。"""
+    if not commerce_configured():
+        return None
+    return await _ensure_catalog_snapshot()
+
+
+async def warm_catalog_snapshot_safe():
+    """后台预热商城全量目录缓存；失败仅告警，不阻断启动或写入伪造数据。"""
+    from yuxi.utils import logger
+
+    try:
+        snapshot = await warm_catalog_snapshot()
+        if snapshot is not None:
+            logger.info(
+                "Commerce catalog warmup complete: version={}, items={}",
+                snapshot.get("version"),
+                len(snapshot.get("items", [])),
+            )
+        return snapshot
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.warning(f"Commerce catalog warmup failed: type={type(exc).__name__}")
+        return None
 
 
 def _filtered_catalog(snapshot, category_codes):

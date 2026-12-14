@@ -336,19 +336,21 @@ function settleDraft(snapshot){
 function failLocalSend(operation=localSend.value){
  if(operation?.message?.status==='cancelled')return
  // A failed local preparation may restore only the untouched composer it cleared.
- if(!operation||disposed||operation.scope!==storageContext()||operation.epoch!==epoch||operation.generation!==sendGeneration||task.value.invalidated||!messages.value.includes(operation.message)||operation.message.requestId&&task.value.submitUnknown)return
+ if(!operation||disposed||operation.scope!==storageContext()||operation.generation!==sendGeneration||task.value.invalidated||!messages.value.includes(operation.message)||operation.message.requestId&&task.value.submitUnknown)return
  operation.message.status='failed'
  if(operation.consumeDraft!==false&&question.value===''&&textVersion===operation.clearedVersion){question.value=operation.message.text;quoteDraft.value=operation.message.replyQuote||null}
 }
 function stopQuestion(){
  if(!preparingSend.value)return flow.cancelRequest()
  const operation=localSend.value
- if(!operation||disposed||!visible||operation.scope!==storageContext()||operation.epoch!==epoch||operation.generation!==sendGeneration)return
+ if(!operation||disposed||!visible||operation.scope!==storageContext()||operation.generation!==sendGeneration)return
  // No AI request exists yet. Invalidate both preparation and its late reads;
  // an empty conversation may finish creating, but this question cannot submit.
  operation.message.status='cancelled'
- epoch++;sendGeneration++;localSend.value=null;sendPhase.value='';pendingUser=null;submittedDraft=null
- sending.value=false;restoring=false;chatError.value='';flow.pause()
+ const needsReturnVerify=!returnVerified.value&&entryReady.value
+ epoch++;sendGeneration++;activeSendFlight=null;localSend.value=null;sendPhase.value='';pendingUser=null;submittedDraft=null
+ sending.value=false;restoring=false;returning.value=false;returnFlight=null;chatError.value='';flow.pause()
+ if(needsReturnVerify)void refreshReturn()
 }
 function rememberReading(value){
   if(readingSuspended.value)return
@@ -377,7 +379,7 @@ function messageStatus(message){
    }
   }})
 }
-let disposed=false,visible=true,loading=null,returnFlight=null,epoch=0,pageScope=storageContext(),flowScope=pageScope,draftVersion=0,sendGeneration=0,openingCamera=false,pendingUser=null,submittedDraft=null,desiredType='consultation',restoring=false,suspended=false,loadedDate='',startNewHandled=false
+let disposed=false,visible=true,loading=null,returnFlight=null,activeSendFlight=null,pendingHiddenScroll=false,epoch=0,pageScope=storageContext(),flowScope=pageScope,draftVersion=0,sendGeneration=0,openingCamera=false,pendingUser=null,submittedDraft=null,desiredType='consultation',restoring=false,suspended=false,loadedDate='',startNewHandled=false
 function canPrefetchSwapMeal(plan,item){
   if(!plan||!item)return false
   const mealType=item.meal_type
@@ -796,7 +798,7 @@ async function retryWeeklyPlan(plan){
   catch(error){if(current())chatError.value=error.message||'重试未完成，请稍后再试。'}
   finally{if(ticket===weeklyRetryGeneration)weeklyBusy.value=false}
 }
-function clearPrivate({preserveProfileIntent=false,preservePlanningPause=false}={}){rosterOpen.value=false;selection.close();quoteDraft.value=null;swapClient.clear();cancelHistorySelection();conversationHistory.clear();deniedHistoryThread.value='';todayMenuClient.clear({preserveProfileIntent,preservePlanningPause});clearEntryRetry(false);selectionGeneration++;historyDenied=false;historyReadOnly.value=false;historyLoading.value=false;historyError.value='';historyNotice.value='';continuationChecking.value=false;continuationError.value='';pendingEntrySend.value=null;clearReturnRetry();localSend.value=null;sendPhase.value='';scrollRevision++;latestAvailable.value=false;detailRef.value?.clear();resetEntryUI();onboardingPending.value=false;inlineTodayOpen.value=false;historyOpen.value=false;conversationId.value='';conversationThreadId.value='';conversationBusinessDate.value='';conversationDrafts.clear();releaseParkedChats();syncReplyActivity('');entryReady.value=false;returnVerified.value=false;returning.value=false;returnError.value='';prompts.value=[];promptDate.value='';promptProfileKey.value='';mealsLoading.value=false;mealReadError.value='';latestReference.value=null;dailyPlans.value={};stopPlanTimers();referenceSelection=null;refreshedTerminal='';newConversationWelcome.value=false;preparedThreadId.value='';epoch++;sendGeneration++;sending.value=false;loading=null;returnFlight=null;profileLoading.value=false;const previousChat=activeChat;activateChat(createChatSession());previousChat.flow.hide();client.reset();familyClient.reset();familyPanel.value=false;familySelection.value=null;messages.value=[];question.value='';chatError.value='';profile.value=null;task.value={};selectedMeal.value=null;removeDraft();pendingUser=null;submittedDraft=null;voiceRef.value?.cancel();voiceBusy.value=false;voiceMode.value=false;cardVisible.value=false}
+function clearPrivate({preserveProfileIntent=false,preservePlanningPause=false}={}){rosterOpen.value=false;selection.close();quoteDraft.value=null;swapClient.clear();cancelHistorySelection();conversationHistory.clear();deniedHistoryThread.value='';todayMenuClient.clear({preserveProfileIntent,preservePlanningPause});clearEntryRetry(false);selectionGeneration++;historyDenied=false;historyReadOnly.value=false;historyLoading.value=false;historyError.value='';historyNotice.value='';continuationChecking.value=false;continuationError.value='';pendingEntrySend.value=null;clearReturnRetry();localSend.value=null;sendPhase.value='';scrollRevision++;latestAvailable.value=false;detailRef.value?.clear();resetEntryUI();onboardingPending.value=false;inlineTodayOpen.value=false;historyOpen.value=false;conversationId.value='';conversationThreadId.value='';conversationBusinessDate.value='';conversationDrafts.clear();releaseParkedChats();syncReplyActivity('');entryReady.value=false;returnVerified.value=false;returning.value=false;returnError.value='';prompts.value=[];promptDate.value='';promptProfileKey.value='';mealsLoading.value=false;mealReadError.value='';latestReference.value=null;dailyPlans.value={};stopPlanTimers();referenceSelection=null;refreshedTerminal='';newConversationWelcome.value=false;preparedThreadId.value='';epoch++;sendGeneration++;activeSendFlight=null;pendingHiddenScroll=false;sending.value=false;loading=null;returnFlight=null;profileLoading.value=false;const previousChat=activeChat;activateChat(createChatSession());previousChat.flow.hide();client.reset();familyClient.reset();familyPanel.value=false;familySelection.value=null;messages.value=[];question.value='';chatError.value='';profile.value=null;task.value={};selectedMeal.value=null;removeDraft();pendingUser=null;submittedDraft=null;voiceRef.value?.cancel();voiceBusy.value=false;voiceMode.value=false;cardVisible.value=false}
 function rememberThread({migrateLegacy=false}={}){
   if(flowScope!==storageContext()||props.route.taskType&&props.route.taskType!=='consultation'||!task.value.entry?.thread_id||!task.value.memberId)return
   const key=`homepage-chat-threads:${task.value.memberId}:${localDate()}`,old=scopedStorage.getStorageSync(key)||[]
@@ -874,9 +876,10 @@ function visibleConversationMessage(message,explicit){
   if(explicit&&!conversationBusinessDate.value||props.route.taskType)return true
   return chatBusinessDate(message.createdAt)===(conversationBusinessDate.value||localDate())
 }
-async function restoreChat(type=desiredType,{fresh=false,pending=null,preserveView=false,readHistory=true,verifyEntry=false}={}){
+async function restoreChat(type=desiredType,{fresh=false,pending=null,preserveView=false,readHistory=true,verifyEntry=false,alive=null}={}){
   if(!profile.value)return
   const scope=storageContext(),ticket=epoch
+  const stillAlive=alive||(()=>!disposed&&ticket===epoch&&scope===storageContext())
   if(type==='reference_meal_preview'&&!referenceSelection)referenceSelection=chooseReference(profile.value,'今天三餐',{today:localDate(),tomorrow:localDate(new Date(Date.now()+86400000)),memberId:props.route.memberId})
   const anchor=type==='reference_meal_preview'?profile.value.members.find(m=>referenceSelection.participant_ids.includes(m.id)&&m.healthMemberId):null
   const id=pending?.member_id||anchor?.healthMemberId||props.route.memberId||selfProfileMember(profile.value)?.healthMemberId
@@ -896,12 +899,12 @@ async function restoreChat(type=desiredType,{fresh=false,pending=null,preserveVi
   try{
     const options=(!props.route.taskType||props.route.taskType==='consultation')&&conversationId.value?{conversationId:conversationId.value,...(type==='consultation'&&conversationThreadId.value?{threadId:conversationThreadId.value}:type==='reference_meal_preview'&&conversationThreadId.value?{rootThreadId:conversationThreadId.value}:{})}:undefined
     await flow.open(id,type,selection,{...options,fresh})
-    if(disposed||ticket!==epoch||scope!==storageContext())return
+    if(!stillAlive())return
     if(verifyEntry&&!task.value.available&&!task.value.invalidated&&!task.value.consentOption){
       throw Object.assign(new Error('咨询连接暂不可用'),{code:'CONSULTATION_UNAVAILABLE'})
     }
     if(pending&&!await flow.restoreReferenceRequest(pending.thread_id,pending.request_id))throw new Error('当前问题无法恢复，请重新读取。')
-    if(disposed||ticket!==epoch||scope!==storageContext())return
+    if(!stillAlive())return
     if(task.value.entry?.thread_id){
       rememberThread({migrateLegacy:!options})
       if(!readHistory)return
@@ -909,7 +912,7 @@ async function restoreChat(type=desiredType,{fresh=false,pending=null,preserveVi
       const pointers=props.route.taskType?[{thread_id:currentThread}]:conversationId.value?(scopedStorage.getStorageSync('conversation-threads:'+conversationId.value)||[]):(scopedStorage.getStorageSync(`homepage-chat-threads:${id}:${localDate()}`)||[])
       if(!pointers.some(p=>p.thread_id===currentThread))pointers.push({thread_id:currentThread,memberId:id})
       const results=await Promise.allSettled(pointers.map(async p=>({...(await readChatSnapshot(p.thread_id)),threadId:p.thread_id,memberId:p.memberId||id})))
-      if(disposed||ticket!==epoch||scope!==storageContext()||task.value.invalidated)return
+      if(!stillAlive()||task.value.invalidated)return
       const invalid=[]
       results.forEach((r,i)=>{if(r.status==='rejected'){if(![403,404,409,410].includes(Number(r.reason?.code)))throw r.reason;invalid.push(pointers[i].thread_id)}})
       if(invalid.length&&!props.route.taskType){
@@ -928,16 +931,18 @@ async function restoreChat(type=desiredType,{fresh=false,pending=null,preserveVi
       const live=unmatched.filter(m=>!m.localOnly&&m.historyCached===false&&readableThreads.has(m.threadId)&&visibleConversationMessage(m,!!options?.conversationId))
       messages.value=[...[...saved,...live].sort((a,b)=>(Date.parse(a.createdAt)||0)-(Date.parse(b.createdAt)||0)),...unmatched.filter(m=>m.localOnly)]
       rememberThread()
-      for(const date of new Set(saved.map(message=>message.planDate).filter(Boolean))){
-        if(date!==localDate())void loadDailyPlan(profile.value.householdId,date,ticket,scope).catch(e=>{if(!disposed&&visible&&ticket===epoch&&scope===storageContext())mealReadError.value=e.message})
+      if(visible){
+        for(const date of new Set(saved.map(message=>message.planDate).filter(Boolean))){
+          if(date!==localDate())void loadDailyPlan(profile.value.householdId,date,ticket,scope).catch(e=>{if(!disposed&&visible&&ticket===epoch&&scope===storageContext())mealReadError.value=e.message})
+        }
       }
       const active=snapshots.find(s=>s.threadId===currentThread)?.runs.find(r=>['queued','dispatched','pending','running','cancel_requested'].includes(r.status))
       if(active?.request_id&&!task.value.submitUnknown&&(!task.value.requestId||task.value.status==='queued'&&active.request_id!==task.value.requestId))await flow.restoreRequest(active.request_id,{preferActive:true})
-      if(!preserveView)await scrollLatest()
-      void restoreWeeklyPlans()
+      if(!preserveView&&visible)await scrollLatest()
+      if(visible)void restoreWeeklyPlans()
     }else if(readHistory&&!task.value.requestId&&!task.value.available)messages.value=messages.value.filter(m=>m.localOnly)
-  }catch(e){if(!disposed&&ticket===epoch&&scope===storageContext()){if(verifyEntry)throw e;chatError.value=e.message;if(readHistory&&[401,403,404,409,410].includes(Number(e.code))){messages.value=[];question.value='';removeDraft();submittedDraft=null}}}
-  finally{if(ticket===epoch&&scope===storageContext())restoring=false}
+  }catch(e){if(stillAlive()){if(verifyEntry)throw e;chatError.value=e.message;if(readHistory&&[401,403,404,409,410].includes(Number(e.code))){messages.value=[];question.value='';removeDraft();submittedDraft=null}}}
+  finally{if(stillAlive())restoring=false}
 }
 function load(){
   if(disposed)return
@@ -1052,7 +1057,8 @@ function clearMealAccess(date){
   if(familyState.date===date){familyClient.reset();familyPanel.value=false;familySelection.value=null}
   if(latestReference.value?.plan_date===date)latestReference.value=null
 }
-async function loadDailyPlan(familyId,date,mine,scope,{verifyAccess=true,fresh=false}={}){
+async function loadDailyPlan(familyId,date,mine,scope,{verifyAccess=true,fresh=false,alive=null}={}){
+  const stillAlive=alive||(()=>!disposed&&visible&&mine===epoch&&scope===storageContext())
   const operation=readDailyMealPlan(familyId,date,undefined,{fresh,scope})
   const current=planReads[date]
   const ticket=current?.operation===operation&&current.mine===mine&&current.scope===scope
@@ -1060,16 +1066,16 @@ async function loadDailyPlan(familyId,date,mine,scope,{verifyAccess=true,fresh=f
   planReads[date]=ticket
   let plan
   try{plan=await operation}catch(error){
-    if(!disposed&&visible&&mine===epoch&&scope===storageContext()&&planReads[date]===ticket){
-      if(Number(error.code)===401||!getSession()?.token){requireLogin();throw error}
+    if(stillAlive()&&planReads[date]===ticket){
+      if(Number(error.code)===401||!getSession()?.token){if(visible)requireLogin();throw error}
       if(scope===storageContext()){
         if([403,404,409,410].includes(Number(error.code)))clearMealAccess(date)
-        if(Number(error.code)===403&&verifyAccess){mealsLoading.value=false;void refreshReturn({skipOptional:true})}
+        if(visible&&Number(error.code)===403&&verifyAccess){mealsLoading.value=false;void refreshReturn({skipOptional:true})}
       }
     }
     throw error
   }
-  if(disposed||!visible||mine!==epoch||scope!==storageContext())return null
+  if(!stillAlive())return null
   if(planReads[date]!==ticket||ticket.applied)return plan
   ticket.applied=true
   acceptTodayPlan(plan)
@@ -1081,15 +1087,15 @@ async function loadDailyPlan(familyId,date,mine,scope,{verifyAccess=true,fresh=f
     JSON.stringify(plan.regeneration_participants||{})!==JSON.stringify(todayMenu.plan?.regeneration_participants||{})
   const menuChanged=plan.version!==todayMenu.plan?.version||sourcesChanged||regenerationChanged||!todayMenu.plan?.needs_regeneration?.length&&pendingChanged
   const menuWorking=todayMenuClient.isGenerating()
-  if(date===localDate()&&!todayMenu.checking&&!menuWorking&&['ready','error'].includes(todayMenu.phase)&&menuChanged){
+  if(visible&&date===localDate()&&!todayMenu.checking&&!menuWorking&&['ready','error'].includes(todayMenu.phase)&&menuChanged){
     void todayMenuClient.open(profile.value,{readOnly:true})
   }
-  if(!activePlanStatus(plan.pending?.status)&&task.value.requestId&&task.value.taskType==='reference_meal_preview'&&referenceSelection?.plan_date===date&&activePlanStatus(task.value.status))void flow.refresh()
+  if(visible&&!activePlanStatus(plan.pending?.status)&&task.value.requestId&&task.value.taskType==='reference_meal_preview'&&referenceSelection?.plan_date===date&&activePlanStatus(task.value.status))void flow.refresh()
   if(planTimers[date])clearTimeout(planTimers[date])
   delete planTimers[date]
   const polls=planPolls[date]||0
   const awaitingReply=messages.value.some(message=>message.planPending&&message.planDate===date)
-  if(activePlanStatus(plan.pending?.status)&&(polls<45||awaitingReply)){
+  if(visible&&activePlanStatus(plan.pending?.status)&&(polls<45||awaitingReply)){
     planTimers[date]=setTimeout(()=>{delete planTimers[date];planPolls[date]=polls+1;void loadDailyPlan(familyId,date,mine,scope).catch(error=>{if(!disposed&&visible&&mine===epoch&&scope===storageContext())mealReadError.value=error.message})},polls<45?2000:10000)
   }else if(!activePlanStatus(plan.pending?.status))delete planPolls[date]
   return plan
@@ -1151,6 +1157,16 @@ async function refreshReturnState({skipOptional=false}={}){
     profile.value=next
     syncProfilePrompts()
     if(!skipOptional)void todayMenuClient.open(next,{readOnly:!!readDinerDraft(next)})
+    if(activeSendFlight){
+      const inFlight=activeSendFlight
+      await inFlight.catch(()=>{})
+      if(!current())return
+    }
+    flow.resumeStreams?.()
+    if(task.value.invalidated){
+      if(Number(task.value.failureStatus)===401&&(!getSession()?.token||flowScope===storageContext())){requireLogin();return}
+      return await recoverEntry({resetConversation:true,preserveProfileIntent:Number(task.value.failureStatus)===410&&['source_invalidated','profile_source_changed'].includes(task.value.failureCode)})
+    }
     const archived=await restoreReadOnlyHistory(selfProfileMember(next)?.healthMemberId,current)
     const ok=archived||await flow.resume()
     if(!current())return
@@ -1186,6 +1202,7 @@ async function refreshReturnState({skipOptional=false}={}){
       }
     }
     returnVerified.value=true
+    if(pendingHiddenScroll){pendingHiddenScroll=false;void scrollLatest({force:true})}
     recoverParkedChats()
     clearReturnRetry()
     rememberChatEntry(next)
@@ -1212,8 +1229,8 @@ onMounted(()=>{keyboardLayout.start();uni.onNetworkStatusChange?.(reconnectEntry
   resumeEntryUI()
   if(entryReady.value){void refreshReturn().then(()=>restoreWeeklyPlans())}else void load()
 })
-onHide(()=>{selection.close();swapVisible.value=false;swapClient.pause();cancelHistorySelection();todayMenuClient.pause();todayMenu.verified=false;clearEntryRetry();entryRecovery=null;if(historyLoading.value||continuationChecking.value)entryReady.value=false;selectionGeneration++;historyLoading.value=false;continuationChecking.value=false;switchingConversation.value=false;clearReturnRetry();if(pendingEntrySend.value){messages.value=messages.value.filter(message=>message!==pendingEntrySend.value.message);pendingEntrySend.value=null}if(localSend.value?.message.localOnly)failLocalSend();localSend.value=null;sendPhase.value='';scrollRevision++;pauseEntryUI();historyOpen.value=false;if(scrollTimer!==null)clearTimeout(scrollTimer);scrollTimer=null;visible=false;suspended=true;pauseParkedChats();epoch++;sendGeneration++;loading=null;returnFlight=null;profileLoading.value=false;returning.value=false;restoring=false;returnVerified.value=false;mealsLoading.value=false;stopPlanTimers();voiceRef.value?.cancel();flow.pause();pendingUser=null;sending.value=false;client.pause();familyClient.pause();familyPanel.value=false;familySelection.value=null})
-onUnmounted(()=>{selection.close();stopDishSwap();swapClient.clear();todayMenuClient.dispose();uni.offNetworkStatusChange?.(reconnectEntry);clearEntryRetry();entryRecovery=null;selectionGeneration++;clearReturnRetry();scrollRevision++;pauseEntryUI();entryMotion.dispose();if(scrollTimer!==null)clearTimeout(scrollTimer);disposed=true;returnFlight=null;epoch++;draftVersion++;stopPlanTimers();client.dispose();familyClient.dispose();flushReplyActivity();releaseParkedChats();flow.hide()})
+onHide(()=>{selection.close();swapVisible.value=false;swapClient.pause();cancelHistorySelection();todayMenuClient.pause();todayMenu.verified=false;clearEntryRetry();entryRecovery=null;if(historyLoading.value||continuationChecking.value)entryReady.value=false;selectionGeneration++;historyLoading.value=false;continuationChecking.value=false;switchingConversation.value=false;clearReturnRetry();if(pendingEntrySend.value){messages.value=messages.value.filter(message=>message!==pendingEntrySend.value.message);pendingEntrySend.value=null}const keepBackgroundSend=sending.value&&!!localSend.value&&!disposed&&flowScope===storageContext();if(!keepBackgroundSend){if(localSend.value?.message.localOnly)failLocalSend();localSend.value=null;sendPhase.value=''}scrollRevision++;pauseEntryUI();historyOpen.value=false;if(scrollTimer!==null)clearTimeout(scrollTimer);scrollTimer=null;visible=false;suspended=true;pauseParkedChats();epoch++;loading=null;returnFlight=null;profileLoading.value=false;returning.value=false;restoring=false;returnVerified.value=false;mealsLoading.value=false;stopPlanTimers();voiceRef.value?.cancel();if(keepBackgroundSend){flow.suspendStreams?.()}else{sendGeneration++;activeSendFlight=null;flow.pause();pendingUser=null;sending.value=false}client.pause();familyClient.pause();familyPanel.value=false;familySelection.value=null})
+onUnmounted(()=>{selection.close();stopDishSwap();swapClient.clear();todayMenuClient.dispose();uni.offNetworkStatusChange?.(reconnectEntry);clearEntryRetry();entryRecovery=null;selectionGeneration++;clearReturnRetry();scrollRevision++;pauseEntryUI();entryMotion.dispose();if(scrollTimer!==null)clearTimeout(scrollTimer);disposed=true;returnFlight=null;activeSendFlight=null;pendingHiddenScroll=false;epoch++;sendGeneration++;draftVersion++;stopPlanTimers();client.dispose();familyClient.dispose();flushReplyActivity();releaseParkedChats();flow.hide()})
 async function openFormalDetail(meal,arrangement,date,extra={}){
  if(voiceBusy.value||!arrangement||!profile.value)return
  const scope=storageContext(),mine=epoch
@@ -1315,7 +1332,8 @@ async function replyWithDailyPlan(user,plan,mealTypes,snapshot,text,pending=fals
   messages.value.push({id:newHealthRequestId(),role:'assistant',text,planDate:plan.date,planMeals:[...mealTypes],...(pending?{planPending:true}:{})})
   if(pending)acceptTodayPlan(dailyPlans.value[plan.date]||plan)
   settleDraft(snapshot)
-  await scrollLatest({force:true})
+  if(visible)await scrollLatest({force:true})
+  else pendingHiddenScroll=true
 }
 async function sendQuestion(promptAction='',outgoing=null){
   if(disposed||!visible||flowScope!==storageContext())return
@@ -1352,7 +1370,9 @@ async function sendQuestion(promptAction='',outgoing=null){
   if(!profile.value){chatError.value=entryError.value||'咨询资料尚未读到，请重新读取咨询资料后再发送。';return}
   entryMotion.enter();releaseComposerIntent()
   const scope=storageContext(),mine=epoch,sendTicket=++sendGeneration,text=outgoingText.trim(),image=outgoingImage&&{...outgoingImage},snapshot={...captureDraft(),consumeDraft}
+  const sendAlive=()=>!disposed&&scope===storageContext()&&flowScope===scope&&sendTicket===sendGeneration
   sending.value=true;chatError.value=''
+  const flight=(async()=>{
   let stage='select-task',user=null,localOperation=null
   try{
     const flexibleConsultation=!props.route.taskType||props.route.taskType==='consultation'
@@ -1368,25 +1388,25 @@ async function sendQuestion(promptAction='',outgoing=null){
     user=reactive({id:newHealthRequestId(),role:'user',text,...(outgoingQuote?{replyQuote:outgoingQuote}:{}),createdAt:new Date().toISOString(),status:'sending',localOnly:true,...(image?{image}:{})})
     localOperation=reactive({message:user,scope,epoch:mine,generation:sendTicket,consumeDraft,clearedVersion:0,submitting:false})
     localSend.value=localOperation;messages.value.push(user)
-    if(consumeDraft){question.value='';localOperation.clearedVersion=textVersion;uni.hideKeyboard?.()}
-    sendPhase.value='正在准备对话';void scrollLatest({force:true})
+    if(consumeDraft){question.value='';localOperation.clearedVersion=textVersion;if(visible)uni.hideKeyboard?.()}
+    sendPhase.value='正在准备对话';if(visible)void scrollLatest({force:true})
     let intent=null
     if(flexibleConsultation&&!image){
       if(!conversationThreadId.value&&task.value.taskType==='consultation'&&task.value.entry?.thread_id)rememberThread()
       if(!conversationThreadId.value){
-        await restoreChat('consultation',{readHistory:false})
-        if(disposed||!visible||mine!==epoch||scope!==storageContext()||sendTicket!==sendGeneration)return
+        await restoreChat('consultation',{readHistory:false,alive:sendAlive})
+        if(!sendAlive())return
         if(!task.value.available)throw new Error(task.value.error||task.value.notice||'咨询连接尚未就绪，请先核对家庭档案与授权。')
         if(!task.value.entry?.thread_id)await flow.createEntry()
-        if(disposed||!visible||mine!==epoch||scope!==storageContext()||sendTicket!==sendGeneration)return
+        if(!sendAlive())return
         rememberThread()
-        if(task.value.entry?.thread_id)await restoreChat('consultation')
-        if(disposed||!visible||mine!==epoch||scope!==storageContext()||sendTicket!==sendGeneration)return
+        if(task.value.entry?.thread_id)await restoreChat('consultation',{alive:sendAlive})
+        if(!sendAlive())return
         if(!conversationThreadId.value)throw new Error(task.value.error||task.value.notice||'咨询连接尚未建立，原问题已保留。')
       }
       stage='classify-intent';sendPhase.value='正在理解问题'
       const {data}=await request({path:'/api/health/v1/chat-intent',method:'POST',timeout:18000,data:{text,...(outgoingQuote?{reply_quote:outgoingQuote}:{}),client_request_id:user.id,thread_id:conversationThreadId.value||null,previous_date:referenceSelection?.plan_date||null,previous_meals:referenceSelection?.meal_types||[],awaiting_meal_details:task.value.taskType==='reference_meal_preview'&&task.value.result?.type==='needs_input'}})
-      if(disposed||!visible||mine!==epoch||scope!==storageContext()||sendTicket!==sendGeneration)return
+      if(!sendAlive())return
       if(!['nutrition_consultation','single_day_meal','exclusive_plan','needs_clarification'].includes(data?.route))throw new Error('问题分类结果无法读取，原问题已保留。')
       intent=data
       if(intent.route==='single_day_meal'&&(!/^\d{4}-\d{2}-\d{2}$/.test(intent.business_date||'')||!Array.isArray(intent.meal_types)||!intent.meal_types.length||intent.meal_types.some(meal=>!['breakfast','lunch','dinner'].includes(meal))||!['generate','view','change','continue'].includes(intent.action)))throw new Error('餐单日期或餐次无法确认，原问题已保留。')
@@ -1394,7 +1414,10 @@ async function sendQuestion(promptAction='',outgoing=null){
         const now=new Date().toISOString()
         user.status='completed';user.requestId=String(user.id);snapshot.conversation=conversationId.value
         messages.value.push({id:newHealthRequestId(),requestId:user.id,role:'assistant',text:intent.message||'请说明想咨询营养，还是安排哪一天的餐单。',createdAt:now,localOnly:true,quoteSourceRequest:true,exclusivePlanEntry:intent.route==='exclusive_plan'})
-        user.localOnly=true;settleDraft(snapshot);await scrollLatest({force:true});return
+        user.localOnly=true;settleDraft(snapshot)
+        if(visible)await scrollLatest({force:true})
+        else pendingHiddenScroll=true
+        return
       }
     }
     const mealIntent=intent?.route==='single_day_meal'?{date:intent.business_date,meals:intent.meal_types,revision:intent.action==='change'}:null
@@ -1404,8 +1427,8 @@ async function sendQuestion(promptAction='',outgoing=null){
     stage='prepare-conversation'
     if(flexibleConsultation&&action==='view'){
       const date=intent.business_date
-      const plan=await loadDailyPlan(profile.value.householdId,date,epoch,scope)
-      if(disposed||!visible||mine!==epoch||scope!==storageContext()||sendTicket!==sendGeneration||!plan)return
+      const plan=await loadDailyPlan(profile.value.householdId,date,epoch,scope,{alive:sendAlive})
+      if(!sendAlive()||!plan)return
       await replyWithDailyPlan(user,plan,requestedMealTypes,snapshot,plan.status==='ready'?'这是已安排的餐单。':'这一天还没有餐单。');return
     }
     let continuing=flexibleConsultation&&!image&&task.value.taskType==='reference_meal_preview'&&task.value.result?.type==='needs_input'&&intent?.action==='continue'
@@ -1417,11 +1440,11 @@ async function sendQuestion(promptAction='',outgoing=null){
     // remains discoverable in the server-backed conversation drawer.
     if(type!=='consultation'&&flexibleConsultation&&!conversationThreadId.value){
       if(!conversationId.value)conversationId.value=newHealthRequestId()
-      stage='create-conversation-anchor';await restoreChat('consultation')
-      if(disposed||!visible||mine!==epoch||scope!==storageContext()||sendTicket!==sendGeneration)return
+      stage='create-conversation-anchor';await restoreChat('consultation',{alive:sendAlive})
+      if(!sendAlive())return
       if(!task.value.available)throw new Error(task.value.error||task.value.notice||chatError.value||'请先核对营养咨询资料与授权。')
       if(!task.value.entry?.thread_id)await flow.createEntry()
-      if(disposed||!visible||mine!==epoch||scope!==storageContext()||sendTicket!==sendGeneration)return
+      if(!sendAlive())return
       rememberThread()
       if(!conversationThreadId.value)throw new Error(task.value.error||'对话尚未建立，原问题已保留，请重试。')
     }
@@ -1438,8 +1461,8 @@ async function sendQuestion(promptAction='',outgoing=null){
       referenceFollowUp=referenceAdjustment&&!changedRequirements&&['family_id','plan_date','participant_ids','meal_types'].every(key=>JSON.stringify(selection[key])===JSON.stringify(referenceSelection[key]))
       if(!continuing)referenceSelection=selection
       if(action==='change'&&!mealIntent&&!referenceAdjustment&&!referenceFollowUp&&referenceSelection.meal_types.length===3&&!/三餐|全天|一天/.test(text))throw new Error('请说明要调整早餐、午餐还是晚餐。')
-      const plan=await loadDailyPlan(profile.value.householdId,referenceSelection.plan_date,epoch,scope)
-      if(disposed||!visible||mine!==epoch||scope!==storageContext()||sendTicket!==sendGeneration)return
+      const plan=await loadDailyPlan(profile.value.householdId,referenceSelection.plan_date,epoch,scope,{alive:sendAlive})
+      if(!sendAlive())return
       if(!plan)throw new Error('暂时无法读取餐单，请重试。')
       const explicitMembers=/全家|一家|家人|我们|家庭(?:三餐|配餐|餐单|菜单|用餐|饮食计划)|为我|给我|帮我|本人|自己|一个人|一人|只(?:有|给)?我/.test(text)||profile.value.members.some(member=>[member.name,member.relation].some(label=>typeof label==='string'&&label.length>1&&['给','为','帮'].some(prefix=>['','我','我的'].some(owner=>text.includes(prefix+owner+label)))))
       rebuildReference=referenceSelection.meal_types.some(meal=>plan.needs_regeneration?.includes(meal))&&!activePlanStatus(plan.pending?.status)
@@ -1468,42 +1491,42 @@ async function sendQuestion(promptAction='',outgoing=null){
       }
       referenceSelection.daily_base_version=plan.version
     }
-    if(type==='reference_meal_preview'&&(!referenceFollowUp||intent?.action==='change')||!task.value.memberId||task.value.taskType!==type)await restoreChat(type,{fresh:intent?.action==='change'||rebuildReference||newConversationWelcome.value&&(task.value.taskType!==type||!task.value.entry?.thread_id)})
-    if(disposed||!visible||mine!==epoch||scope!==storageContext()||sendTicket!==sendGeneration)return
+    if(type==='reference_meal_preview'&&(!referenceFollowUp||intent?.action==='change')||!task.value.memberId||task.value.taskType!==type)await restoreChat(type,{fresh:intent?.action==='change'||rebuildReference||newConversationWelcome.value&&(task.value.taskType!==type||!task.value.entry?.thread_id),alive:sendAlive})
+    if(!sendAlive())return
     if(task.value.canRetry)return
     if(!task.value.available){chatError.value=task.value.error||task.value.notice||chatError.value||'请先在该成员的家庭档案中完成资料和咨询同意。';return}
     if(!task.value.entry?.thread_id){
       await flow.createEntry()
-      if(disposed||!visible||mine!==epoch||scope!==storageContext()||sendTicket!==sendGeneration)return
-      rememberThread();if(task.value.entry?.thread_id)await restoreChat(type)
+      if(!sendAlive())return
+      rememberThread();if(task.value.entry?.thread_id)await restoreChat(type,{alive:sendAlive})
     }
-    if(disposed||!visible||mine!==epoch||scope!==storageContext()||sendTicket!==sendGeneration)return
+    if(!sendAlive())return
     rememberThread()
-    if(disposed||!visible||mine!==epoch||scope!==storageContext())return
+    if(!sendAlive())return
     if(!task.value.entry?.thread_id){chatError.value=task.value.error||task.value.notice||'咨询尚未建立，请重新读取后再发送。';return}
     stage='read-image'
     const images=image?[await chatImageContent(image)]:[]
-    if(disposed||!visible||mine!==epoch||scope!==storageContext())return
+    if(!sendAlive())return
     stage='queue-message'
     snapshot.conversation=conversationId.value;snapshot.requestId='';submittedDraft=snapshot
     rememberThread()
     stage='save-draft'
     saveConversationTask({memberId:historyMemberId.value||task.value.memberId,taskMemberId:task.value.memberId,type,date:localDate(),newConversation:newConversationWelcome.value,conversationId:conversationId.value,...(type==='reference_meal_preview'?{selection:referenceSelection}:{})});desiredType=type
     stage='scroll-message'
-    await scrollLatest({force:true})
-    if(disposed||!visible||mine!==epoch||scope!==storageContext()||sendTicket!==sendGeneration)return
+    if(visible)await scrollLatest({force:true})
+    if(!sendAlive())return
     stage='submit-task'
     pendingUser=user;localOperation.submitting=true;sendPhase.value='正在提交问题'
     const accepted=await flow.submit(text,false,images,outgoingQuote)
-    if(disposed||!visible||mine!==epoch||scope!==storageContext())return
+    if(!sendAlive())return
     if(!accepted&&action==='generate'&&type==='reference_meal_preview'&&task.value.submitRejected&&[409,423].includes(Number(task.value.failureStatus))){
-      const plan=await loadDailyPlan(profile.value.householdId,referenceSelection.plan_date,epoch,scope)
-      if(disposed||!visible||mine!==epoch||scope!==storageContext()||sendTicket!==sendGeneration)return
+      const plan=await loadDailyPlan(profile.value.householdId,referenceSelection.plan_date,epoch,scope,{alive:sendAlive})
+      if(!sendAlive())return
       const covered=plan?.status==='ready'&&referenceSelection.meal_types.every(type=>plan.meals.some(item=>item.meal_type===type&&JSON.stringify((item.members||[]).map(m=>m.id).sort())===JSON.stringify(referenceSelection.participant_ids)))
       if(covered||activePlanStatus(plan?.pending?.status)){
         pendingUser=null;submittedDraft=null
-        await restoreChat('consultation',{readHistory:false})
-        if(disposed||!visible||mine!==epoch||scope!==storageContext()||sendTicket!==sendGeneration||task.value.invalidated||!task.value.available)return
+        await restoreChat('consultation',{readHistory:false,alive:sendAlive})
+        if(!sendAlive()||task.value.invalidated||!task.value.available)return
         user.requestId='';delete user.errorCode;snapshot.requestId=''
         await replyWithDailyPlan(user,plan,referenceSelection.meal_types,snapshot,covered?'这是已安排的餐单。':'餐单正在生成，完成后会在这里更新。',!covered);return
       }
@@ -1514,7 +1537,7 @@ async function sendQuestion(promptAction='',outgoing=null){
     // 未确认提交由任务状态接管，避免恢复后仍残留一份本地错误。
     else if(!task.value.submitUnknown)chatError.value=task.value.result?.code==='daily_plan_version_changed'
       ?mealVersionChangedText:task.value.error||'回复尚未完成，原问题和图片已保留。'
-  }catch(e){if(!disposed&&visible&&mine===epoch&&scope===storageContext()){
+  }catch(e){if(sendAlive()){
     if(stage==='weekly'&&user){user.status=e.code==='NETWORK_ERROR'?'unknown':'failed';if(consumeDraft&&!question.value)question.value=text}
     chatError.value=e.message
     if(e?.name==='TypeError'){
@@ -1528,10 +1551,14 @@ async function sendQuestion(promptAction='',outgoing=null){
     }
   }}
   finally{if(sendTicket===sendGeneration){
+    activeSendFlight=null
     if(localOperation&&user.status!=='completed'&&(user.localOnly||['failed','rejected','interrupted','cancelled'].includes(user.status)))failLocalSend(localOperation)
     localSend.value=null;sendPhase.value='';pendingUser=null;sending.value=false
-    if(!disposed&&visible&&mine===epoch&&scope===storageContext()&&chatError.value)uni.showToast({title:chatError.value,icon:'none',duration:3500})
+    if(!disposed&&visible&&scope===storageContext()&&chatError.value)uni.showToast({title:chatError.value,icon:'none',duration:3500})
   }}
+  })()
+  if(sending.value&&sendTicket===sendGeneration)activeSendFlight=flight
+  return flight
 }
 async function resumePlanQuestion(pending=todayPlan.value?.pending){
   if(chatBusy.value||!['needs_input','reference_candidates'].includes(pending?.status)||pending.selection?.family_id!==profile.value?.householdId||pending.selection?.plan_date!==localDate())return

@@ -62,7 +62,7 @@ export function createHealthTaskFlow({ send = request, session = getSession, rev
   let conversationOptions = null
   let epoch = 0, readVersion = 0, timer = null, polls = 0, pendingQuery = '', storageKey = '', activeRead = null
   let streams = [], streamKey = '', streamAttempts = 0, streamEpoch = 0, cursors = {}, pendingImages = []
-  let pendingImageKeys = [], pendingQuote = null
+  let pendingImageKeys = [], pendingQuote = null, streamsSuspended = false
   let state = { memberId: '', taskType: '', title: '', loading: false, busy: false, refreshing: false, available: false, readOnly: false, finalMessageId: null,
     consentOption: null, entry: null, requestId: '', runId: '', requests: [], submitUnknown: false, status: '', result: null, recordedMeals: [], error: '', notice: '', profileIssues: [], businessCode: '', ...streamState() }
   let readFailures = 0, resultFailures = 0, pollingNotice = '', stopNetwork = null
@@ -102,6 +102,7 @@ export function createHealthTaskFlow({ send = request, session = getSession, rev
   }
   function hide() {
     forceNewEntry = false
+    streamsSuspended = false
     epoch++; readVersion++; activeRead = null; stop(); pendingQuery = ''; pendingQuote = null; pendingImages = []; storageKey = ''; cursors = {}
     pendingImageKeys = []; conversationOptions = null; resultFailures = 0
     state = { memberId: '', taskType: '', title: '', loading: false, busy: false, refreshing: false, available: false, readOnly: false, finalMessageId: null,
@@ -110,10 +111,21 @@ export function createHealthTaskFlow({ send = request, session = getSession, rev
   }
   // A covered page keeps its task and uncertain submission, but rejects late callbacks.
   function pause() {
+    streamsSuspended = false
     epoch++; readVersion++; activeRead=null; stop(); if(state.cancelPhase==='requesting'){state.cancelPhase='unknown';save()} state.busy = false; state.loading = false; state.refreshing=false
     emit()
   }
+  // Suspend active SSE/polling while the page is hidden without aborting an in-flight send.
+  function suspendStreams() {
+    streamsSuspended = true
+    readVersion++; activeRead = null; stop(); state.refreshing = false
+    emit()
+  }
+  function resumeStreams() {
+    streamsSuspended = false
+  }
   async function resume() {
+    streamsSuspended = false
     if (!state.memberId || !state.taskType || !session()?.token) return false
     const ticket = token(), memberId = state.memberId, taskType = state.taskType
     state.loading = true; state.error = ''; emit()
@@ -460,7 +472,8 @@ export function createHealthTaskFlow({ send = request, session = getSession, rev
       if (!current(ticket)) return
       if (response.data?.request_id !== state.requestId || response.data?.thread_id !== state.entry.thread_id) throw mismatch()
       state.submitUnknown = false; state.status = 'queued'; pendingQuery = ''; pendingQuote = null; pendingImages = []; save()
-      await refresh(ticket)
+      if (!streamsSuspended) await refresh(ticket)
+      else emit()
       return true
     } catch (error) {
       if(current(ticket)&&error.noticeRejected===true){
@@ -622,7 +635,7 @@ export function createHealthTaskFlow({ send = request, session = getSession, rev
     }
   }
   function startPolling(ticket) {
-    if (timer !== null || !current(ticket)) return
+    if (streamsSuspended || timer !== null || !current(ticket)) return
     const id = state.requestId
     if (!id || terminalStatuses.has(state.status)) return
     if (!stopNetwork) stopNetwork = watchNetwork(() => {
@@ -646,6 +659,7 @@ export function createHealthTaskFlow({ send = request, session = getSession, rev
     }, delay)
   }
   function startStreams(ticket) {
+    if (streamsSuspended) return
     const id = state.requestId, runId = state.runId, key = `${id}:${runId}`
     if (streamKey === key || streamAttempts >= 5 || cancellationActive()) return
     stopStreams(); streamKey = key; streamAttempts++
@@ -759,6 +773,6 @@ export function createHealthTaskFlow({ send = request, session = getSession, rev
     } finally { if (valid()) { state.busy = false; save(); emit() } }
   }
 
-  return { open, hide, pause, resume, acceptConsent, createEntry, submit, refresh, selectRequest, restoreRequest, restoreReferenceRequest, cancelRequest, invalidateThread,
+  return { open, hide, pause, suspendStreams, resumeStreams, resume, acceptConsent, createEntry, submit, refresh, selectRequest, restoreRequest, restoreReferenceRequest, cancelRequest, invalidateThread,
     getState: () => ({ ...state, canRetry: (!!pendingQuery || pendingImages.length > 0) && state.submitUnknown }) }
 }
