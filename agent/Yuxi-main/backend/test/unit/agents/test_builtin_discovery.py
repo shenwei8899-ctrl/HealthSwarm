@@ -279,13 +279,14 @@ def test_shipping_skills_keep_required_dependencies():
         "query_family_nutrition_knowledge",
     ]
     assert found["family-nutritionist"]["name"] == "家庭营养师"
-    assert found["family-nutritionist"]["version"] == "2026.11.16.1"
+    assert found["family-nutritionist"]["version"] == "2026.12.14.1"
     assert found["family-nutritionist"]["tool_dependencies"] == [
         "get_food_categories",
         "find_food_packages",
         "select_food_products",
         "get_confirmed_profile",
         "get_confirmed_diet",
+        "get_daily_meal_plan",
         "get_complete_health_profile",
         "get_member_weight_records",
         "get_member_blood_pressure_records",

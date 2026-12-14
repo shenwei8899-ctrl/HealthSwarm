@@ -19,6 +19,7 @@ from yuxi.agents.toolkits.health import (
     get_food_categories,
     select_food_products,
     get_confirmed_diet,
+    get_daily_meal_plan,
     get_confirmed_profile,
     get_complete_health_profile,
     get_member_weight_records,
@@ -68,13 +69,29 @@ class HealthAuthorizationMiddleware(AgentMiddleware):
             }
 
     async def awrap_model_call(self, request, handler):
-        """完整回执先参与失效过滤，再精简模型可见的旧家庭库工具过程。"""
+        """完整回执先参与失效过滤，再精简模型可见的旧家庭库工具过程，并注入实时北京时间。"""
+        from langchain_core.messages import SystemMessage
+
         from yuxi.services.health_family_kb_service import filter_family_kb_history
         from yuxi.services.health_meal_feedback_service import filter_health_history
+        from yuxi.utils.datetime_utils import shanghai_now
 
         messages = await filter_health_history(request.runtime.context, request.messages)
         messages = filter_family_kb_history(messages)
-        return await handler(request.override(messages=messages))
+        if not hasattr(request, "system_message"):
+            return await handler(request.override(messages=messages))
+        now = shanghai_now()
+        weekdays = ("星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+        date_note = (
+            f"\n\n当前服务端北京时间：{now.strftime('%Y-%m-%d')}（{weekdays[now.weekday()]}，"
+            f"{now.strftime('%H:%M')}，Asia/Shanghai）。"
+            "回答“今天几号/昨天/前天/近期”等时间问题一律以此为准，"
+            "严禁根据饮食记录、体检报告或记忆的最新日期倒推今天日期。"
+        )
+        original = request.system_message
+        content = original.content if original else ""
+        content = content + date_note if isinstance(content, str) else [*content, {"type": "text", "text": date_note}]
+        return await handler(request.override(messages=messages, system_message=SystemMessage(content=content)))
 
 
 class HealthConsultationAgent(BaseAgent):
@@ -89,6 +106,7 @@ class HealthConsultationAgent(BaseAgent):
         select_food_products,
         get_confirmed_profile,
         get_confirmed_diet,
+        get_daily_meal_plan,
         get_complete_health_profile,
         get_member_weight_records,
         get_member_blood_pressure_records,

@@ -365,6 +365,7 @@ class HealthConsultationRepository:
                     scopes += ("diet_edit",)
                 if used_tools.intersection(
                     {
+                        "get_daily_meal_plan",
                         "get_complete_health_profile",
                         "get_member_weight_records",
                         "get_member_blood_pressure_records",

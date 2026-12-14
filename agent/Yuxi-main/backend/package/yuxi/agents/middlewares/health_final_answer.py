@@ -297,7 +297,7 @@ class HealthFinalAnswerMiddleware(AgentMiddleware[HealthFinalAnswerState]):
             and not re.search(
                 r"[。！!？?；;\n]|我|家人|家里|孩子|老人|怀孕|哺乳|年龄|岁|公斤|kg|BMI|"
                 r"病|偏高|偏低|偏好|过敏|禁忌|指标|报告|档案|记录|记住|保存|日志|回顾|"
-                r"吃了|喝了|吃过|刚吃|今天|明天|刚才|上一|前面|这次|这顿|那个|这个|上面|"
+                r"吃了|喝了|吃过|刚吃|今天|明天|昨天|昨日|前天|几号|多少号|日期|星期几|周几|刚才|上一|前面|这次|这顿|那个|这个|上面|"
                 r"安排|生成|制定|规划|设计|餐单|换菜|审核|指南|出处",
                 question,
                 re.IGNORECASE,

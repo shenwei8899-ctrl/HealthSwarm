@@ -119,6 +119,11 @@ async def replace_dish(uid, family_id, day, data):
             row.meal_sources, row.version, row.updated_at = refs, data.version + 1, utc_now_naive()
             await session.flush()
             result = await read_current_plan(uid, family_id, day, session=session)
+            updated_meal = next((item for item in result["meals"] if item["meal_type"] == data.meal_type), None)
+            if updated_meal is not None:
+                from yuxi.services.meal_archive_projection import merge_archive
+
+                merge_archive(row, [updated_meal["meal"]], updated_meal["members"])
             await session.commit()
             return result
 

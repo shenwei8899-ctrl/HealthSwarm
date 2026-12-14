@@ -188,6 +188,28 @@ def test_pending_view_stays_read_only():
     assert result.action == "view"
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "今天是多少号你看看，你再看看昨天给我安排了哪些吃的",
+        "看看昨天给我安排的餐单",
+        "查看昨日晚餐",
+        "昨天和今天给我安排的三餐怎么重复了",
+    ],
+)
+def test_past_date_retrospective_meal_queries_route_to_consultation(text):
+    """查看或核对昨天/昨日已安排餐单交给咨询助手，避免被过去日期拦截或吞掉复合问题。"""
+    result = classify_health_intent(text, today=date(2026, 12, 14))
+    assert result.route == "nutrition_consultation"
+
+
+@pytest.mark.parametrize("text", ["给我安排昨天的晚餐", "换一下昨天的午餐"])
+def test_past_date_generation_or_change_still_requires_clarification(text):
+    """试图为过去日期新安排或修改餐单仍返回澄清提示。"""
+    result = classify_health_intent(text, today=date(2026, 12, 14))
+    assert result.route == "needs_clarification"
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "output", ['{"route":"nutrition_consultation","action":"generate"}', "无效输出", "provider_error", "revoked"]

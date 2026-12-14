@@ -15,10 +15,15 @@ MAIN_MEAL_WEEK_REPEAT_LIMIT = 2
 
 
 def dish_keys(dish):
-    """来源身份和规范菜名同时识别重复，不依赖模型改写的中文译名。"""
-    name = recipe_name_key(dish.get("name", ""))
+    """来源身份、原菜名和中文展示名同时识别重复，避免中英文来源同名菜跨日撞车。"""
+    names = set()
+    display_zh = dish.get("display_zh") if isinstance(dish.get("display_zh"), dict) else {}
+    for candidate in (dish.get("name", ""), dish.get("display_name", ""), display_zh.get("name", "")):
+        key = recipe_name_key(candidate)
+        if key:
+            names.add("name:" + key)
     file_id = (dish.get("source") or {}).get("file_id") or dish.get("file_id")
-    return ({"name:" + name} if name else set()) | ({"file:" + str(file_id)} if file_id else set())
+    return names | ({"file:" + str(file_id)} if file_id else set())
 
 
 def recipe_name_key(name):

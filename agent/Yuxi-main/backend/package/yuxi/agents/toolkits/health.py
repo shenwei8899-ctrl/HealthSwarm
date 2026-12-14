@@ -43,6 +43,24 @@ async def get_confirmed_diet(runtime: ToolRuntime) -> dict:
     return await confirmed_consultation_records(runtime.context, "meal")
 
 
+class DailyMealPlanInput(HealthReadInput):
+    """只允许指定查询日期，身份与家庭由服务端运行上下文决定。"""
+
+    plan_date: str = Field(
+        default="",
+        max_length=10,
+        description="要查询的北京时间日期YYYY-MM-DD（如昨天或今天）；留空默认今天，可查过去30天至未来7天",
+    )
+
+
+@tool(category="health", display_name="已安排家庭餐单", args_schema=DailyMealPlanInput)
+async def get_daily_meal_plan(runtime: ToolRuntime, plan_date: str = "") -> dict:
+    """只读查询当前家庭某天（昨天/今天/明天等）已安排的餐单；与已确认实际饮食日记分开，缺失不代表未进食。"""
+    from yuxi.services.health_consultation_service import daily_meal_plan_for_run
+
+    return await daily_meal_plan_for_run(runtime.context, plan_date)
+
+
 @tool(category="health", display_name="本人确认家庭档案", args_schema=HealthReadInput)
 async def get_complete_health_profile(runtime: ToolRuntime) -> dict:
     """读取固定成员已关联的本人确认档案；自由文本不替代批准安全规则。"""

@@ -11,7 +11,7 @@ from pydantic import ValidationError
 
 from yuxi.agents.buildin.health_consultation.graph import HealthConsultationAgent
 from yuxi.agents.context import BaseContext
-from yuxi.agents.toolkits.health import get_confirmed_diet, get_confirmed_profile
+from yuxi.agents.toolkits.health import get_confirmed_diet, get_confirmed_profile, get_daily_meal_plan
 from yuxi.services import health_consultation_service as service
 from yuxi.services.health_vision_types import ConsultationInput, HealthVisionError, VisionConfigurationInput
 from yuxi.utils.datetime_utils import utc_now_naive
@@ -320,6 +320,7 @@ async def test_actual_graph_only_binds_fixed_read_tools_and_checks_each_model_tu
     }
     assert tool_lists and all(set(names) == expected_tools for names in tool_lists)
     assert system_prompts and all(prompt.startswith(service.CONSULTATION_PROMPT) for prompt in system_prompts)
+    assert all("当前服务端北京时间：" in prompt and "Asia/Shanghai" in prompt for prompt in system_prompts)
     assert all("slug: family-nutritionist" in prompt and "## 咨询流程" in prompt for prompt in system_prompts)
     assert ownership.await_count == 9  # 构图一次，四个模型轮次在预留前后各校验一次。
     assert budget_calls.await_count == 4
@@ -334,3 +335,147 @@ def isolate_account_memory_context(monkeypatch):
     from yuxi.agents.middlewares import health_memory_context
     monkeypatch.setattr(health_memory_context, "process_memory_for_run", AsyncMock(return_value={}))
     monkeypatch.setattr(health_memory_context, "memory_context_for_run", AsyncMock(return_value={}))
+
+
+def test_daily_meal_plan_tool_schema_rejects_identity_overrides():
+    """已安排家庭餐单工具只允许传日期，拒绝伪造身份、家庭或 runtime。"""
+    schema = get_daily_meal_plan.tool_call_schema.model_json_schema()
+    assert set(schema["properties"]) == {"plan_date"}
+    assert get_daily_meal_plan.args_schema.model_config["extra"] == "forbid"
+    for field in ("member_id", "uid", "family_id", "thread_id", "runtime"):
+        with pytest.raises(ValidationError):
+            get_daily_meal_plan.args_schema.model_validate({field: "forged"})
+
+
+@pytest.mark.asyncio
+async def test_daily_meal_plan_for_run_validates_dates_and_projects_arranged_meals(monkeypatch):
+    """按北京时间校验日期范围，并把已安排餐单与已确认实际饮食分开投影。"""
+    from contextlib import asynccontextmanager
+    from datetime import date
+
+    from yuxi.services import daily_meal_plan_service, health_daily_service, health_memory_context_service
+
+    monkeypatch.setattr(health_daily_service, "business_date", lambda now=None: date(2026, 12, 14))
+    context = BaseContext(uid="actor", thread_id="thread", model="synthetic/fixed", run_id="run", worker_id="w")
+    with pytest.raises(HealthVisionError, match="invalid_plan_date"):
+        await service.daily_meal_plan_for_run(context, "2026-13-40")
+    with pytest.raises(HealthVisionError, match="plan_date_out_of_range"):
+        await service.daily_meal_plan_for_run(context, "2026-11-01")
+    with pytest.raises(HealthVisionError, match="plan_date_out_of_range"):
+        await service.daily_meal_plan_for_run(context, "2026-12-25")
+
+    @asynccontextmanager
+    async def session_context():
+        yield SimpleNamespace()
+
+    snapshot = {"model": "synthetic/fixed", "processor": "fp", "policy_version": "v1"}
+    monkeypatch.setattr(service.pg_manager, "get_async_session_context", session_context)
+    monkeypatch.setattr(
+        service.HealthConsultationRepository,
+        "require_attempt",
+        AsyncMock(return_value=SimpleNamespace(input_payload={"health_processing": snapshot})),
+    )
+    monkeypatch.setattr(
+        service,
+        "require_consultation",
+        AsyncMock(return_value=(SimpleNamespace(member_id="member-1", conversation_id="conv-1"), snapshot)),
+    )
+    monkeypatch.setattr(
+        service.HealthVisionRepository,
+        "authorize",
+        AsyncMock(return_value=SimpleNamespace(owner_uid="actor", relationship_label="本人")),
+    )
+    monkeypatch.setattr(
+        health_memory_context_service,
+        "memory_directory",
+        AsyncMock(return_value=(SimpleNamespace(id="fam-1"), {})),
+    )
+    read_plan = AsyncMock(
+        return_value={
+            "status": "ready",
+            "version": 3,
+            "needs_regeneration": [],
+            "meals": [
+                {
+                    "meal_type": "lunch",
+                    "source": {"kind": "selection"},
+                    "members": [{"id": "m1", "name": "我"}],
+                    "meal": {
+                        "dishes": [
+                            {
+                                "name": "Scrambled Eggs",
+                                "display_zh": {"name": "番茄炒蛋"},
+                                "origin": {"source": {"kind": "replacement"}},
+                            }
+                        ]
+                    },
+                }
+            ],
+        }
+    )
+    monkeypatch.setattr(daily_meal_plan_service, "read_current_plan", read_plan)
+
+    result = await service.daily_meal_plan_for_run(context, "2026-12-13")
+    assert result["plan_date"] == "2026-12-13"
+    assert result["status"] == "ready"
+    assert result["family_id"] == "fam-1"
+    assert result["plan_version"] == 3
+    assert result["meals"] == [
+        {
+            "meal_type": "lunch",
+            "source_kind": "selection",
+            "members": ["我"],
+            "dishes": [{"name": "番茄炒蛋", "original_name": "Scrambled Eggs", "swapped": True}],
+            "needs_regeneration": False,
+        }
+    ]
+    assert read_plan.await_args.kwargs["include_display"] is False
+
+
+@pytest.mark.asyncio
+async def test_daily_meal_plan_checkpoint_rejects_switched_family(monkeypatch):
+    """切换或离开家庭后，历史 checkpoint 中的旧家庭餐单不能继续复用。"""
+    from contextlib import asynccontextmanager
+    import json
+    from langchain_core.messages import ToolMessage
+
+    from yuxi.services import health_memory_context_service, health_reply_quote_service, service_notice_service
+
+    @asynccontextmanager
+    async def session_context():
+        yield SimpleNamespace()
+
+    snapshot = {"model": "synthetic/fixed", "processor": "fp", "policy_version": "v1"}
+    monkeypatch.setattr(service.pg_manager, "get_async_session_context", session_context)
+    monkeypatch.setattr(
+        service.HealthConsultationRepository,
+        "require_attempt",
+        AsyncMock(
+            return_value=SimpleNamespace(
+                agent_slug="health-consultation", input_payload={"health_processing": snapshot}
+            )
+        ),
+    )
+    monkeypatch.setattr(service_notice_service, "require_service_notice", AsyncMock())
+    monkeypatch.setattr(health_reply_quote_service, "validate_quote_dependencies", AsyncMock())
+    monkeypatch.setattr(
+        service,
+        "require_consultation",
+        AsyncMock(return_value=(SimpleNamespace(member_id="member-1", conversation_id="conv-1"), snapshot)),
+    )
+    monkeypatch.setattr(service.HealthVisionRepository, "authorize", AsyncMock())
+    monkeypatch.setattr(
+        health_memory_context_service,
+        "memory_directory",
+        AsyncMock(return_value=(SimpleNamespace(id="fam-new"), {})),
+    )
+    context = BaseContext(uid="actor", thread_id="thread", model="synthetic/fixed", run_id="run", worker_id="w")
+    history = [
+        ToolMessage(
+            name="get_daily_meal_plan",
+            tool_call_id="call-plan",
+            content=json.dumps({"family_id": "fam-old", "plan_date": "2026-12-13", "meals": []}),
+        )
+    ]
+    with pytest.raises(HealthVisionError, match="source_invalidated"):
+        await service.require_consultation_attempt(context, history)

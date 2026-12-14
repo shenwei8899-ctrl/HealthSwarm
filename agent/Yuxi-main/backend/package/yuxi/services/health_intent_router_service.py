@@ -281,7 +281,13 @@ def classify_health_intent(
                 message="目前可生成 21 天 AI 专属计划，点击后进入专属计划页面。",
             )
     if (
-        re.search(r"下周|下星期|周[一二三四五六日天]|星期[一二三四五六日天]|昨天|昨日|上周", text)
+        re.search(r"昨天|昨日|前天", text)
+        and (view or re.search(r"安排了|配了|重复|一样|有什么菜|哪些菜|哪些吃的", text))
+        and not change
+    ):
+        return HealthIntentResult(route="nutrition_consultation", action="generate")
+    if (
+        re.search(r"下周|下星期|周[一二三四五六日天]|星期[一二三四五六日天]|昨天|昨日|前天|上周", text)
         and meal_subject
         and (request or view or change)
     ):

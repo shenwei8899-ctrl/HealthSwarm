@@ -158,3 +158,51 @@ def test_preferences_and_history_change_equal_quality_candidates():
     policy["preferences"] = []
     policy["popular"]["file:鸡蛋甲"] = 10
     assert rank_reference_recipes(rows, [], "鸡蛋", variety=policy)[0]["file_id"] == "鸡蛋乙"
+
+
+def test_dish_keys_matches_translated_chinese_display_name_across_sources():
+    """英文原谱翻译后的中文展示名与中文目录同名菜视为同一道菜，邻日不重排。"""
+    yesterday = [
+        {
+            "meal_type": "lunch",
+            "dishes": [{"name": "Scrambled Eggs with Tomato", "display_zh": {"name": "番茄炒蛋"}, "file_id": "en-1"}],
+        }
+    ]
+    today = [{"meal_type": "lunch", "dishes": [{"name": "番茄炒蛋", "file_id": "pg:101"}]}]
+    with pytest.raises(HealthVisionError, match="reference_recipe_repeated"):
+        validate_variety([("a", "2026-12-13", yesterday)], {"family_id": "a", "plan_date": "2026-12-14"}, today)
+
+
+def test_extract_plan_extra_meals_includes_swapped_and_formal_without_double_counting_reference():
+    """仅提取换菜替换菜与正式餐单，参考原菜保留给预览表计数，避免七日重复双计。"""
+    from types import SimpleNamespace
+
+    from yuxi.repositories.reference_variety_repository import _extract_plan_extra_meals
+
+    row = SimpleNamespace(
+        meal_sources={
+            "breakfast": {"kind": "reference", "id": "prev-1"},
+            "lunch": {
+                "kind": "selection",
+                "dish_sources": [
+                    {"source": {"kind": "reference", "id": "prev-1"}},
+                    {
+                        "source": {"kind": "replacement", "id": "rep-1"},
+                        "snapshot": {"dish": {"name": "清炒西兰花", "file_id": "pg:20"}},
+                    },
+                ],
+            },
+            "dinner": {"kind": "formal", "id": "arr-1", "version": 1},
+        },
+        archive_meals={
+            "breakfast": {"meal_type": "breakfast", "dishes": [{"name": "小米粥"}]},
+        },
+    )
+    formal_snapshots = {
+        "arr-1": {"meals": [{"type": "dinner", "dishes": [{"name": "清蒸鲈鱼", "file_id": "formal:1"}]}]}
+    }
+    extracted = _extract_plan_extra_meals(row.meal_sources, row.archive_meals, formal_snapshots)
+    assert extracted == [
+        {"meal_type": "lunch", "dishes": [{"name": "清炒西兰花", "file_id": "pg:20"}]},
+        {"meal_type": "dinner", "dishes": [{"name": "清蒸鲈鱼", "file_id": "formal:1"}]},
+    ]
