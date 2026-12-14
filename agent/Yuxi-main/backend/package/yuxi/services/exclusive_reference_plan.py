@@ -57,7 +57,7 @@ from yuxi.services.reference_recipe_variety import validate_variety, variety_con
 from yuxi.services.exclusive_plan_types import EXCLUSIVE_PLAN_DAYS
 from yuxi.storage.postgres.models_health import HealthRecipeTranslation
 
-REFERENCE_POLICY = {"version": "exclusive-week-v1", "hash": "exclusive-week-v4", "day_count": EXCLUSIVE_PLAN_DAYS}
+REFERENCE_POLICY = {"version": "exclusive-week-v1", "hash": "exclusive-week-v5", "day_count": EXCLUSIVE_PLAN_DAYS}
 TIER_TARGETS = {
     "economy": "以较低食材费用为目标",
     "standard": "以适中食材费用为目标",
@@ -633,6 +633,231 @@ def recipe_cost_evidence(ingredients, catalog, *, product_index=None):
     # 按食材净用量成本排序，避免用更贵包装制造品质档。
     items = procurement["matched_items"]
     return sum(Decimal(item["ingredient_cost_cent"]) for item in items) if items else None
+
+
+_RANKING_PANTRY_FOODS = frozenset(
+    {
+        "水",
+        "盐",
+        "橄榄油",
+        "糖",
+        "姜",
+        "大蒜",
+        "黑胡椒",
+    }
+)
+_RANKING_SEASONING_RE = re.compile(
+    r"(?:^|[\s、,，/（(])(?:"
+    r"清水|温水|开水|热水|冷水|凉白开|饮用水|高汤|骨汤|鸡汤|冰块|"
+    r"食?盐|海盐|食用油|植物油|花生油|菜籽油|玉米油|调和油|色拉油|橄榄油|香油|芝麻油|麻油|花椒油|辣椒油|猪油|黄油|"
+    r"小?葱|大葱|葱花|葱段|葱白|葱姜|老?姜|生姜|姜片|姜丝|姜末|大?蒜|蒜末|蒜片|蒜瓣|蒜蓉|"
+    r"料酒|黄酒|米酒|生抽|老抽|酱油|味极鲜|蒸鱼豉油|蚝油|陈醋|香醋|米醋|白醋|黑醋|醋|"
+    r"白砂?糖|绵白糖|冰糖|红糖|砂糖|代糖|蜂蜜|"
+    r"黑?胡椒|白胡椒|胡椒粉|花椒|麻椒|八角|大料|桂皮|香叶|草果|小茴香|干辣椒|小米辣|朝天椒|辣椒粉|辣椒面|"
+    r"五香粉|十三香|孜然|咖喱粉|淀粉|生粉|玉米淀粉|土豆淀粉|红薯淀粉|水淀粉|"
+    r"酵母|干酵母|泡打粉|小苏打|碱面|食用碱|味精|鸡精|鸡粉|松鲜鲜|"
+    r"豆瓣酱|郫县豆瓣|甜面酱|黄豆酱|豆豉|芝麻酱|花生酱|番茄酱|沙拉酱|腐乳|南乳|沙茶酱|柱侯酱|海鲜酱|"
+    r"白芝麻|黑芝麻|熟芝麻|枸杞|香菜|芫荽|薄荷|迷迭香|百里香|罗勒|柠檬汁"
+    r")(?=$|[\s、,，/）)0-9一二两三四五六七八九十半少适])",
+    re.I,
+)
+_RANKING_RANGE_GRAMS_RE = re.compile(
+    r"(?P<lo>\d+(?:\.\d+)?)\s*[-–~至到]\s*(?P<hi>\d+(?:\.\d+)?)\s*(?P<unit>公斤|千克|公克|克|kg\b|g\b)",
+    re.I,
+)
+_RANKING_ML_RE = re.compile(
+    r"(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>升|毫升|ml\b|l\b)",
+    re.I,
+)
+_RANKING_COUNT_RE = re.compile(
+    r"(?P<value>\d+(?:\.\d+)?|[半一二两三四五六七八九十])\s*(?P<unit>个|枚|只|根|条|块|盒|把|棵|颗|朵|片|碗|杯|勺|汤匙|茶匙|斤)",
+)
+_CN_NUM = {"半": Decimal("0.5"), "一": Decimal(1), "二": Decimal(2), "两": Decimal(2), "三": Decimal(3), "四": Decimal(4), "五": Decimal(5), "六": Decimal(6), "七": Decimal(7), "八": Decimal(8), "九": Decimal(9), "十": Decimal(10)}
+_SKU_WEIGHT_RE = re.compile(r"(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>公斤|千克|公克|克|kg\b|g\b|斤|毫升|升|ml\b|l\b)", re.I)
+
+
+def _is_ranking_seasoning(line: str, food: str | None) -> bool:
+    """排菜成本估算阶段跳过水与基础调味辅料，不让缺盐/缺酵母把整道菜归零。"""
+    if optional_reference_ingredient(line):
+        return True
+    if food in _RANKING_PANTRY_FOODS:
+        return True
+    stripped = line.strip()
+    if not stripped:
+        return True
+    return bool(_RANKING_SEASONING_RE.search(stripped))
+
+
+def _estimated_grams_for_ranking(line: str, food: str | None) -> Decimal | None:
+    """仅用于内部三档排序的宽松克重换算，绝不用于真实结账报价。"""
+    exact = explicit_grams(line)
+    if exact is not None:
+        return exact
+    rng = _RANKING_RANGE_GRAMS_RE.search(line)
+    if rng:
+        lo, hi = Decimal(rng.group("lo")), Decimal(rng.group("hi"))
+        scale = Decimal(1000) if rng.group("unit").lower() in {"kg", "公斤", "千克"} else Decimal(1)
+        mid = (lo + hi) / Decimal(2) * scale
+        return mid if mid > 0 else None
+    ml_match = _RANKING_ML_RE.search(line)
+    if ml_match:
+        val = Decimal(ml_match.group("value"))
+        scale = Decimal(1000) if ml_match.group("unit").lower() in {"l", "升"} else Decimal(1)
+        return val * scale if val > 0 else None
+    cnt_match = _RANKING_COUNT_RE.search(line)
+    if cnt_match:
+        raw_val = cnt_match.group("value")
+        val = _CN_NUM[raw_val] if raw_val in _CN_NUM else Decimal(raw_val)
+        unit = cnt_match.group("unit")
+        if val <= 0:
+            return None
+        if unit == "斤":
+            return val * Decimal(500)
+        joined = f"{food or ''} {line}"
+        if unit in {"个", "枚", "只"}:
+            if re.search(r"蛋", joined):
+                return val * Decimal(50)
+            if re.search(r"虾", joined):
+                return val * Decimal(20)
+            if re.search(r"鸡腿|鸭腿", joined):
+                return val * Decimal(150)
+            if re.search(r"鸡翅|翅中|翅根", joined):
+                return val * Decimal(45)
+            if re.search(r"番茄|西红柿|土豆|红薯|洋葱|青椒|彩椒|苹果|香蕉|梨|桃", joined):
+                return val * Decimal(150)
+            return val * Decimal(100)
+        if unit in {"根", "条"}:
+            if re.search(r"鱼", joined):
+                return val * Decimal(450)
+            if re.search(r"排骨|肋排", joined):
+                return val * Decimal(120)
+            return val * Decimal(200)
+        if unit in {"块", "盒"}:
+            if re.search(r"豆腐", joined):
+                return val * Decimal(250)
+            return val * Decimal(100)
+        if unit in {"把", "棵", "颗", "朵"}:
+            return val * Decimal(150)
+        if unit == "片":
+            return val * Decimal(30)
+        if unit == "碗":
+            return val * Decimal(150)
+        if unit == "杯":
+            return val * Decimal(200)
+        if unit in {"勺", "汤匙"}:
+            return val * Decimal(15)
+        if unit == "茶匙":
+            return val * Decimal(5)
+    if re.search(r"适量|少许|若干", line):
+        return Decimal(100)
+    return None
+
+
+def _sku_net_grams_for_ranking(sku: dict) -> Decimal | None:
+    """提取在售 SKU 净重用于估算单位克价（优先结构化映射，其次规格文本）。"""
+    mappings = sku.get("ingredients") or []
+    if len(mappings) == 1:
+        mapping = mappings[0]
+        try:
+            net_val = mapping.get("net_value")
+            if net_val is not None:
+                net = (
+                    Decimal(str(net_val))
+                    * Decimal(str(mapping.get("convert_ratio", 1)))
+                    * (Decimal(1) - Decimal(str(mapping.get("loss_rate", 0))))
+                )
+                unit = str(mapping.get("net_unit") or "g").lower()
+                if unit in {"kg", "公斤", "千克", "l", "升"}:
+                    net *= Decimal(1000)
+                if net > 0:
+                    return net
+        except (InvalidOperation, ValueError, TypeError):
+            pass
+    for field in ("net_content_value",):
+        if sku.get(field) is not None:
+            try:
+                val = Decimal(str(sku[field]))
+                unit = str(sku.get("net_content_unit") or "g").lower()
+                if unit in {"kg", "公斤", "千克", "l", "升"}:
+                    val *= Decimal(1000)
+                if val > 0:
+                    return val
+            except (InvalidOperation, ValueError, TypeError):
+                pass
+    spec_text = " ".join(
+        str(sku.get(k) or "") for k in ("net_content", "sku_name", "product_name")
+    )
+    match = _SKU_WEIGHT_RE.search(spec_text)
+    if match:
+        val = Decimal(match.group("value"))
+        unit = match.group("unit").lower()
+        if unit in {"kg", "公斤", "千克", "l", "升"}:
+            val *= Decimal(1000)
+        elif unit == "斤":
+            val *= Decimal(500)
+        if val > 0:
+            return val
+    return None
+
+
+def recipe_ranking_cost_estimate(ingredients, catalog, *, product_index=None) -> dict:
+    """仅用于内部三档排菜排序的主食材估算成本（跳过水与基础调味料，按已匹配主料单位克价求和）。
+
+    严格与面向用户的 reference_procurement() 结账报价分离，绝不作为真实商品报价展示。
+    """
+    items = (catalog or {}).get("items") or []
+    index = product_index if product_index is not None else ReferenceProductIndex(items)
+    total_main = 0
+    matched_main = 0
+    matched_cost = Decimal(0)
+    matched_foods: list[str] = []
+
+    for line in ingredients or ():
+        food = ingredient_food_for_products(line, items, index=index)
+        if food is None:
+            cleaned_line = re.sub(r"[（(][^）)]{0,24}[）)]", "", line).strip()
+            if cleaned_line and cleaned_line != line:
+                food = ingredient_food_for_products(cleaned_line, items, index=index)
+        if _is_ranking_seasoning(line, food):
+            continue
+        total_main += 1
+        if not food or not items:
+            continue
+        est_grams = _estimated_grams_for_ranking(line, food)
+        if est_grams is None or est_grams <= 0:
+            continue
+        products = index.by_food.get(food, [])
+        if not products:
+            continue
+        best_cost: Decimal | None = None
+        for product in products:
+            for sku in product.get("skus") or [product]:
+                if (
+                    sku.get("sale_status", "available") != "available"
+                    or type(sku.get("available_quantity")) is not int
+                    or sku["available_quantity"] <= 0
+                ):
+                    continue
+                price_cent = sku.get("price_cent")
+                if type(price_cent) is not int or price_cent < 0:
+                    continue
+                net_grams = _sku_net_grams_for_ranking(sku)
+                if net_grams is None or net_grams <= 0:
+                    continue
+                cost = (est_grams / net_grams) * Decimal(price_cent)
+                if best_cost is None or cost < best_cost:
+                    best_cost = cost
+        if best_cost is not None:
+            matched_main += 1
+            matched_cost += best_cost
+            matched_foods.append(food)
+
+    return {
+        "matched_cost_cent": matched_cost if matched_main > 0 else None,
+        "matched_main_count": matched_main,
+        "total_main_count": total_main,
+        "matched_foods": tuple(matched_foods),
+    }
 
 
 def explicit_grams(line):

@@ -10,7 +10,12 @@ from sqlalchemy import select
 from yuxi.repositories.exclusive_plan_repository import ExclusivePlanRepository
 from yuxi.services.daily_commerce_service import commerce_request, current_catalog
 from yuxi.services.daily_arrangement_projection import ingredient_requirements
-from yuxi.services.exclusive_llm_planner import plan_exclusive_tier_week
+from yuxi.services.exclusive_llm_planner import (
+    collect_tier_dish_keys,
+    estimate_tier_week_cost_cent,
+    plan_exclusive_tier_week,
+)
+from yuxi.utils.logging_config import logger
 from yuxi.services.exclusive_plan_generation import (
     TIERS,
     content_hash,
@@ -206,11 +211,22 @@ async def generate_exclusive_tiers(context, uid, fid, seed, policy, catalog):
     if policy == PREVIEW_POLICY:
         day_count = policy.get("day_count", 7)
         loaded_inputs = None
-        for tier_index, tier in enumerate(TIERS):
+        tier_names = list(TIERS)
+        tier_est_costs: dict[str, Decimal] = {}
+        tier_dish_sets: dict[str, set[str]] = {}
+        for tier_index, tier in enumerate(tier_names):
             await context.raise_if_cancelled()
             async with pg_manager.get_async_session_context() as session:
                 row = await owned_group(session, context)
-                previous = deepcopy(row.progress.get("tiers", {}).get(tier, []))
+                all_saved_tiers = row.progress.get("tiers", {})
+                previous = deepcopy(all_saved_tiers.get(tier, []))
+                cross_tier_used_keys: set[str] = set()
+                for other_tier, other_entries in all_saved_tiers.items():
+                    if other_tier != tier:
+                        cross_tier_used_keys.update(collect_tier_dish_keys(other_entries))
+                prev_tier_entries = (
+                    all_saved_tiers.get(tier_names[tier_index - 1]) if tier_index > 0 else None
+                )
                 start_str = row.selection["plan_date"]
                 start_day = date.fromisoformat(start_str)
                 day_seed = f"{seed}:{row.progress.get('generation', 0)}"
@@ -222,6 +238,7 @@ async def generate_exclusive_tiers(context, uid, fid, seed, policy, catalog):
                     )
                     assert_basis(row, check_ctx)
                     await validate_saved_days(session, check_ctx, previous)
+                    tier_dish_sets[tier] = collect_tier_dish_keys(previous)
                     continue
                 if loaded_inputs is None:
                     loaded_inputs = await exclusive_context(
@@ -235,6 +252,22 @@ async def generate_exclusive_tiers(context, uid, fid, seed, policy, catalog):
                 assert_basis(row, loaded_inputs)
                 if previous:
                     await validate_saved_days(session, loaded_inputs, previous)
+
+            profiles_by_id = loaded_inputs.get("profiles") or {}
+            min_week_est_cost_cent: Decimal | None = None
+            if tier_index > 0:
+                prev_tier_name = tier_names[tier_index - 1]
+                if prev_tier_name in tier_est_costs:
+                    min_week_est_cost_cent = tier_est_costs[prev_tier_name]
+                elif prev_tier_entries:
+                    min_week_est_cost_cent = await asyncio.to_thread(
+                        estimate_tier_week_cost_cent,
+                        prev_tier_entries,
+                        catalog=catalog,
+                        product_index=product_index,
+                        profiles_by_id=profiles_by_id,
+                    )
+                    tier_est_costs[prev_tier_name] = min_week_est_cost_cent
 
             async def authorize_model():
                 async with pg_manager.get_async_session_context() as auth_session:
@@ -256,6 +289,8 @@ async def generate_exclusive_tiers(context, uid, fid, seed, policy, catalog):
                 authorize_fn=authorize_model,
                 recipe_cost_fn=recipe_cost_evidence,
                 procurement_fn=reference_procurement,
+                excluded_dish_keys=cross_tier_used_keys,
+                min_week_est_cost_cent=min_week_est_cost_cent,
             )
 
             async def save_tier(session, _record):
@@ -276,9 +311,32 @@ async def generate_exclusive_tiers(context, uid, fid, seed, policy, catalog):
                 current_row.updated_at = utc_now_naive()
 
             await context.run_owned_transaction(save_tier)
+            tier_dish_sets[tier] = collect_tier_dish_keys(planned_entries)
+            tier_est_costs[tier] = await asyncio.to_thread(
+                estimate_tier_week_cost_cent,
+                planned_entries,
+                catalog=catalog,
+                product_index=product_index,
+                profiles_by_id=profiles_by_id,
+            )
             await context.set_progress(
                 (tier_index + 1) / len(TIERS) * 90,
                 "正在准备三档餐单",
+            )
+        if len(tier_est_costs) == len(tier_names):
+            eco_std_overlap = len(tier_dish_sets.get("economy", set()) & tier_dish_sets.get("standard", set()))
+            std_pre_overlap = len(tier_dish_sets.get("standard", set()) & tier_dish_sets.get("premium", set()))
+            eco_pre_overlap = len(tier_dish_sets.get("economy", set()) & tier_dish_sets.get("premium", set()))
+            logger.info(
+                "exclusive_plan_tier_ladder group={} est_week_yuan=(economy={:.1f}, standard={:.1f}, premium={:.1f}) "
+                "cross_tier_key_overlaps=(eco_std={}, std_pre={}, eco_pre={})",
+                seed,
+                float(tier_est_costs["economy"]) / 100.0,
+                float(tier_est_costs["standard"]) / 100.0,
+                float(tier_est_costs["premium"]) / 100.0,
+                eco_std_overlap,
+                std_pre_overlap,
+                eco_pre_overlap,
             )
         return
 

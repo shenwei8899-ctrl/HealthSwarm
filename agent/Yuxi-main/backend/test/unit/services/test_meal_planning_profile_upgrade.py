@@ -735,7 +735,7 @@ def test_exclusive_bucket_caps_and_7day_diversity_with_real_v2_catalog():
 
     from yuxi.services.exclusive_reference_plan import REFERENCE_POLICY
 
-    assert REFERENCE_POLICY["hash"] == "exclusive-week-v4"
+    assert REFERENCE_POLICY["hash"] == "exclusive-week-v5"
 
     all_profiles = bundled_recipe_profiles()
     # 使用全量 1,020 道真实 v2 画像构造完整文档池，验证候选分桶与 7 天终验多样性护栏
@@ -1033,3 +1033,239 @@ async def test_pg_catalog_dishes_with_latin_words_skip_english_translation_guard
     # 3. attach_chinese_display 对 pg: 菜谱不查库也不标 missing
     attached = await attach_chinese_display(None, {"meal_type": "lunch", "dishes": [biang_dish, q_dish]})
     assert all("translation_status" not in d for d in attached["dishes"])
+
+
+def test_exclusive_ranking_cost_ignores_seasonings_and_stratifies_three_tiers():
+    from decimal import Decimal
+
+    from yuxi.services.exclusive_llm_planner import (
+        collect_tier_dish_keys,
+        estimate_dish_cost_profile,
+        estimate_tier_week_cost_cent,
+    )
+    from yuxi.services.exclusive_reference_plan import recipe_cost_evidence, recipe_ranking_cost_estimate
+
+    # 1. 严格采购核价继续保持诚实（缺盐/酵母或按"个"计量的鸡蛋仍返回 None），
+    #    排菜专用估算跳过水/盐/酵母并按已匹配主食材单位克价汇总。
+    catalog = {
+        "items": [
+            {
+                "sku_id": "sku-egg",
+                "product_name": "新鲜土鸡蛋",
+                "sku_name": "500g",
+                "price_cent": 1200,
+                "sale_status": "available",
+                "available_quantity": 50,
+                "ingredients": [
+                    {
+                        "ingredient_id": "egg",
+                        "ingredient_code": "鸡蛋",
+                        "name": "鸡蛋",
+                        "net_unit": "g",
+                        "net_value": 500,
+                        "review_status": "approved",
+                    }
+                ],
+            },
+            {
+                "sku_id": "sku-chicken",
+                "product_name": "鸡胸肉",
+                "sku_name": "500g",
+                "price_cent": 1800,
+                "sale_status": "available",
+                "available_quantity": 50,
+                "ingredients": [
+                    {
+                        "ingredient_id": "chicken",
+                        "ingredient_code": "鸡胸肉",
+                        "name": "鸡胸肉",
+                        "net_unit": "g",
+                        "net_value": 500,
+                        "review_status": "approved",
+                    }
+                ],
+            },
+            {
+                "sku_id": "sku-beef",
+                "product_name": "鲜牛肉",
+                "sku_name": "500g",
+                "price_cent": 4500,
+                "sale_status": "available",
+                "available_quantity": 50,
+                "ingredients": [
+                    {
+                        "ingredient_id": "beef",
+                        "ingredient_code": "牛肉",
+                        "name": "牛肉",
+                        "net_unit": "g",
+                        "net_value": 500,
+                        "review_status": "approved",
+                    }
+                ],
+            },
+        ]
+    }
+    egg_ing = ("鸡蛋 2 个", "温水 200 毫升", "盐 少许")
+    assert recipe_cost_evidence(egg_ing, catalog) is None
+    egg_rank = recipe_ranking_cost_estimate(egg_ing, catalog)
+    assert egg_rank["total_main_count"] == 1
+    assert egg_rank["matched_main_count"] == 1
+    assert egg_rank["matched_cost_cent"] == Decimal("240")  # 100g / 500g * 1200
+
+    beef_rank = recipe_ranking_cost_estimate(("牛肉 250 克", "葱花 少许", "生抽 10 毫升", "盐 2 克"), catalog)
+    assert beef_rank["total_main_count"] == 1
+    assert beef_rank["matched_main_count"] == 1
+    assert beef_rank["matched_cost_cent"] == Decimal("2250")  # 250g / 500g * 4500
+
+    # 2. 复现用户截图案例：馒头/鸡蛋羹 必须归经济档，鸡丝燕麦咸粥/丝瓜炒蛋 归标准档，滑蛋虾仁/三文鱼烘蛋 归品质档
+    mantou_cent, mantou_tier, _ = estimate_dish_cost_profile(
+        "馒头",
+        ["中筋面粉 120 克", "酵母 2 克"],
+        ["breakfast"],
+        profile={"dish_role": "staple_light", "main_ingredients": ()},
+    )
+    egg_custard_cent, egg_tier, _ = estimate_dish_cost_profile(
+        "鸡蛋羹",
+        ["鸡蛋 3 个（约 150 克）", "温水 200 毫升"],
+        ["breakfast"],
+        profile={"dish_role": "protein_light", "main_ingredients": ("鸡蛋",)},
+    )
+    oat_chicken_cent, oat_tier, _ = estimate_dish_cost_profile(
+        "鸡丝燕麦咸粥",
+        ["即食燕麦片 40 克", "鸡胸肉 80 克"],
+        ["breakfast"],
+        profile={"dish_role": "staple_light", "main_ingredients": ("鸡肉",)},
+    )
+    loofah_egg_cent, loofah_tier, _ = estimate_dish_cost_profile(
+        "丝瓜炒蛋",
+        ["丝瓜 250 克", "鸡蛋 2 个"],
+        ["breakfast"],
+        profile={"dish_role": "protein_light", "main_ingredients": ("鸡蛋", "丝瓜")},
+    )
+    shrimp_egg_cent, shrimp_tier, _ = estimate_dish_cost_profile(
+        "滑蛋虾仁",
+        ["虾仁 150 克", "鸡蛋 2 个"],
+        ["breakfast"],
+        profile={"dish_role": "protein_light", "main_ingredients": ("虾", "鸡蛋")},
+    )
+    assert mantou_tier == 1 and egg_tier == 1
+    assert oat_tier == 2 and loofah_tier == 2
+    assert shrimp_tier == 3
+    assert mantou_cent + egg_custard_cent < oat_chicken_cent + loofah_egg_cent < oat_chicken_cent + shrimp_egg_cent
+
+    # 3. 1 分偏好差不能压过价格档位，但健康负分（不适宜慢病菜）仍排在健康正分后面
+    pool_mini = [
+        {
+            "file_id": "pg:eco",
+            "name": "鸡蛋羹",
+            "buckets": ["protein"],
+            "profile": {"dish_role": "protein_light", "main_ingredients": ("鸡蛋",)},
+            "fit_score": 5,
+            "est_cost_cent": Decimal("300"),
+            "cost_tier": 1,
+            "cost_tier_label": "经济",
+            "safe_for_all": True,
+        },
+        {
+            "file_id": "pg:pre",
+            "name": "黑椒牛柳",
+            "buckets": ["protein"],
+            "profile": {"dish_role": "protein_main", "main_ingredients": ("牛肉",)},
+            "fit_score": 6,  # 比鸡蛋羹高 1 分偏好，但属于品质档
+            "est_cost_cent": Decimal("1600"),
+            "cost_tier": 3,
+            "cost_tier_label": "品质",
+            "safe_for_all": True,
+        },
+        {
+            "file_id": "pg:unhealthy_eco",
+            "name": "重盐咸蛋",
+            "buckets": ["protein"],
+            "profile": {"dish_role": "protein_light", "main_ingredients": ("鸡蛋",)},
+            "fit_score": -5,  # 慢病扣分
+            "est_cost_cent": Decimal("200"),
+            "cost_tier": 1,
+            "cost_tier_label": "经济",
+            "safe_for_all": True,
+        },
+    ]
+    eco_buckets, _ = select_bucketed_candidates(pool_mini, "economy", (1000, 2000), 1, 6, "seed1")
+    pre_buckets, _ = select_bucketed_candidates(pool_mini, "premium", (5000, 10000), 1, 6, "seed1")
+    assert [x["file_id"] for x in eco_buckets["protein"]] == ["pg:eco", "pg:pre", "pg:unhealthy_eco"]
+    assert [x["file_id"] for x in pre_buckets["protein"]] == ["pg:pre", "pg:eco", "pg:unhealthy_eco"]
+
+    # 4. 真实 1,020 道 v2 画像全量跑三档 7 天：经济 < 标准 < 品质（整周及早餐均严格递增）且三档菜品 0 重叠！
+    all_profiles = bundled_recipe_profiles()
+    docs = [
+        _make_catalog_doc(
+            rid,
+            prof["recipe_id"],
+            [f"{m} 150克" for m in (prof.get("main_ingredients") or ("面粉",))],
+            ["正常烹调"],
+        )
+        for rid, prof in all_profiles.items()
+    ]
+    profiles_map = {CATALOG_PREFIX + rid: prof for rid, prof in all_profiles.items()}
+    selection = {
+        "family_id": "fam_tier",
+        "plan_date": "2026-12-14",
+        "participant_ids": ["m1"],
+        "meal_types": ["breakfast", "lunch", "dinner"],
+    }
+    members = [{"id": "m1", "age_band": "18–64岁", "conditions": [], "goals": ["饮食均衡"], "dietary": {"cuisines": ["家常菜"], "tastePreferences": ["清淡"]}}]
+    plan_context = {
+        "current": {"members": members, "food_restrictions": [], "memory_restrictions": []},
+        "documents": docs,
+        "profiles": profiles_map,
+        "translations_by_key": {},
+    }
+    variety = variety_context([], selection, members)
+    pool = build_safe_recipe_pool(plan_context, {"items": []}, variety=variety)
+    pool_by_id = {c["file_id"]: c for c in pool}
+
+    used_keys: set[str] = set()
+    tier_days: dict[str, list[dict]] = {}
+    tier_fids: dict[str, set[str]] = {}
+    tier_total_costs: dict[str, Decimal] = {}
+    tier_bf_costs: dict[str, Decimal] = {}
+
+    for tier, bounds in (("economy", (1000, 2000)), ("standard", (3000, 5000)), ("premium", (5000, 10000))):
+        b_lists, _ = select_bucketed_candidates(
+            pool, tier, bounds, 1, 6, "tier_seed", excluded_dish_keys=used_keys
+        )
+        days = _repair_and_finalize_week(
+            None,
+            {},
+            b_lists,
+            pool,
+            selection,
+            date(2026, 12, 14),
+            7,
+            [],
+            "tier_seed",
+            tier,
+            member_rules=variety["member_rules"],
+            excluded_dish_keys=used_keys,
+        )
+        entries = [{"day": {"day_no": d_no, "plan_date": d_date}, "meals": d_meals} for d_no, d_date, d_meals in days]
+        tier_days[tier] = entries
+        tier_fids[tier] = {
+            d["file_id"] for e in entries for m in e["meals"] for d in m["dishes"]
+        }
+        tier_total_costs[tier] = estimate_tier_week_cost_cent(entries, pool_by_id=pool_by_id)
+        tier_bf_costs[tier] = sum(
+            Decimal(pool_by_id[d["file_id"]]["est_cost_cent"])
+            for e in entries
+            for m in e["meals"]
+            if m["meal_type"] == "breakfast"
+            for d in m["dishes"]
+        )
+        used_keys.update(collect_tier_dish_keys(entries))
+
+    # 三档之间完全无重复菜品
+    assert not (tier_fids["economy"] & tier_fids["standard"])
+    assert not (tier_fids["standard"] & tier_fids["premium"])
+    assert not (tier_fids["economy"] & tier_fids["premium"])
+    # 整周及早餐估算主料成本均严格满足 经济型 < 标准型 < 品质型
+    assert tier_total_costs["economy"] < tier_total_costs["standard"] < tier_total_costs["premium"]
+    assert tier_bf_costs["economy"] < tier_bf_costs["standard"] < tier_bf_costs["premium"]
