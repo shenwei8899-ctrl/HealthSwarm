@@ -1269,3 +1269,152 @@ def test_exclusive_ranking_cost_ignores_seasonings_and_stratifies_three_tiers():
     # 整周及早餐估算主料成本均严格满足 经济型 < 标准型 < 品质型
     assert tier_total_costs["economy"] < tier_total_costs["standard"] < tier_total_costs["premium"]
     assert tier_bf_costs["economy"] < tier_bf_costs["standard"] < tier_bf_costs["premium"]
+
+
+def test_repair_prevents_dinner_staple_light_slot_deadlock_for_1_and_2_diners():
+    """复现线上 17:44 故障：大模型在 2 道餐首槽选入 staple_light（或 3 道餐前两槽选 staple_light+soup）绝不能死锁 422。"""
+    all_profiles = bundled_recipe_profiles()
+    docs = [
+        _make_catalog_doc(
+            rid,
+            f"菜_{rid}",
+            [f"{m} 150克" for m in (prof.get("main_ingredients") or ("面粉",))],
+            ["正常烹调"],
+        )
+        for rid, prof in all_profiles.items()
+    ]
+    profiles_map = {CATALOG_PREFIX + rid: prof for rid, prof in all_profiles.items()}
+    staple_light_dinners = [
+        CATALOG_PREFIX + rid
+        for rid, p in all_profiles.items()
+        if p["is_meal_dish"]
+        and not p["is_herbal_therapy"]
+        and "dinner" in p["meal_slots"]
+        and p["dish_role"] == "staple_light"
+    ]
+    soup_dinners = [
+        CATALOG_PREFIX + rid
+        for rid, p in all_profiles.items()
+        if p["is_meal_dish"]
+        and not p["is_herbal_therapy"]
+        and "dinner" in p["meal_slots"]
+        and p["dish_role"] == "soup"
+    ]
+    assert staple_light_dinners and soup_dinners
+
+    # 1. 单人家庭（每餐 2 道）：第 1~7 天晚餐首槽均故意塞 staple_light
+    selection_1 = {
+        "family_id": "fam_deadlock_1",
+        "plan_date": "2026-12-14",
+        "participant_ids": ["m1"],
+        "meal_types": ["breakfast", "lunch", "dinner"],
+    }
+    members_1 = [{"id": "m1", "age_band": "18–64岁", "conditions": [], "goals": ["饮食均衡"], "dietary": {}}]
+    ctx_1 = {
+        "current": {"members": members_1, "food_restrictions": [], "memory_restrictions": []},
+        "documents": docs,
+        "profiles": profiles_map,
+        "translations_by_key": {},
+    }
+    variety_1 = variety_context([], selection_1, members_1)
+    pool_1 = build_safe_recipe_pool(ctx_1, {"items": []}, variety=variety_1)
+    bl_1, _ = select_bucketed_candidates(pool_1, "standard", (3000, 5000), 1, 6, "dl_seed")
+    draft_1 = {
+        "days": [
+            {
+                "day_no": d,
+                "meals": [
+                    {
+                        "meal_type": "dinner",
+                        "dishes": [
+                            {
+                                "file_id": staple_light_dinners[d % len(staple_light_dinners)],
+                                "alternative_for": [],
+                                "replaces_file_id": None,
+                            }
+                        ],
+                    }
+                ],
+            }
+            for d in range(1, 8)
+        ]
+    }
+    days_1 = _repair_and_finalize_week(
+        draft_1,
+        {},
+        bl_1,
+        pool_1,
+        selection_1,
+        date(2026, 12, 14),
+        7,
+        [],
+        "dl_seed",
+        "standard",
+        member_rules=variety_1["member_rules"],
+    )
+    assert len(days_1) == 7
+    for _, _, day_meals in days_1:
+        dinner = next(m for m in day_meals if m["meal_type"] == "dinner")
+        roles = [profiles_map[d["file_id"]]["dish_role"] for d in dinner["dishes"]]
+        assert len(roles) == 2
+        assert "staple_light" not in roles
+
+    # 2. 双人家庭（午晚 3 道）：前两槽故意塞 staple_light + soup
+    selection_2 = {
+        "family_id": "fam_deadlock_2",
+        "plan_date": "2026-12-14",
+        "participant_ids": ["m1", "m2"],
+        "meal_types": ["breakfast", "lunch", "dinner"],
+    }
+    members_2 = [
+        {"id": "m1", "age_band": "18–64岁", "conditions": [], "goals": ["饮食均衡"], "dietary": {}},
+        {"id": "m2", "age_band": "18–64岁", "conditions": [], "goals": ["饮食均衡"], "dietary": {}},
+    ]
+    ctx_2 = {
+        "current": {"members": members_2, "food_restrictions": [], "memory_restrictions": []},
+        "documents": docs,
+        "profiles": profiles_map,
+        "translations_by_key": {},
+    }
+    variety_2 = variety_context([], selection_2, members_2)
+    pool_2 = build_safe_recipe_pool(ctx_2, {"items": []}, variety=variety_2)
+    bl_2, _ = select_bucketed_candidates(pool_2, "standard", (3000, 5000), 2, 8, "dl_seed2")
+    draft_2 = {
+        "days": [
+            {
+                "day_no": d,
+                "meals": [
+                    {
+                        "meal_type": "dinner",
+                        "dishes": [
+                            {
+                                "file_id": staple_light_dinners[d % len(staple_light_dinners)],
+                                "alternative_for": [],
+                                "replaces_file_id": None,
+                            },
+                            {
+                                "file_id": soup_dinners[d % len(soup_dinners)],
+                                "alternative_for": [],
+                                "replaces_file_id": None,
+                            },
+                        ],
+                    }
+                ],
+            }
+            for d in range(1, 8)
+        ]
+    }
+    days_2 = _repair_and_finalize_week(
+        draft_2,
+        {},
+        bl_2,
+        pool_2,
+        selection_2,
+        date(2026, 12, 14),
+        7,
+        [],
+        "dl_seed2",
+        "standard",
+        member_rules=variety_2["member_rules"],
+    )
+    assert len(days_2) == 7

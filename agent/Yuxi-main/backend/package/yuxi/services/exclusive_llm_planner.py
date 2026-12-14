@@ -1021,34 +1021,31 @@ def _repair_and_finalize_week(
                             protein_cap = 5 if primary == "鸡蛋" else (3 if primary == "虾" else 4)
                             if week_main_counts[("protein", primary)] >= protein_cap:
                                 return False
-                # 早餐提前禁止双主食，防止前序槽位堆叠两个 staple_light
-                if profiles_by_id and meal_type == "breakfast" and prof is not None and needed_shared >= 2:
-                    existing_bf_roles = [
-                        profiles_by_id[d["file_id"]]["dish_role"]
-                        for d in chosen_shared
-                        if d["file_id"] in profiles_by_id
-                    ]
-                    if prof["dish_role"] == "staple_light" and "staple_light" in existing_bf_roles:
-                        return False
-                # 最后一个槽位时确保餐桌骨架完整（早餐严格 1 主食 + 非主食；午晚≥2道须含素菜与蛋白）
-                if profiles_by_id and len(chosen_shared) + 1 == needed_shared and needed_shared >= 2:
-                    roles = [
+                # 逐槽位前瞻校验餐桌骨架可达性，避免前序槽位选入 staple_light/双主食 等导致末槽数学无解死锁
+                if profiles_by_id and needed_shared >= 2:
+                    trial_roles = [
                         profiles_by_id[d["file_id"]]["dish_role"]
                         for d in chosen_shared
                         if d["file_id"] in profiles_by_id
                     ]
                     if prof is not None:
-                        roles.append(prof["dish_role"])
+                        trial_roles.append(prof["dish_role"])
+                    remaining_after = needed_shared - len(chosen_shared) - 1
                     if meal_type == "breakfast":
-                        staple_count = sum(1 for r in roles if r == "staple_light")
-                        if staple_count != 1:
+                        staple_count = sum(1 for r in trial_roles if r == "staple_light")
+                        non_staple_count = len(trial_roles) - staple_count
+                        if staple_count > 1:
                             return False
-                    if meal_type != "breakfast":
-                        if not any(r in {"vegetable", "cold_side"} for r in roles) and (
-                            needed_shared >= 3 or "soup" not in roles
-                        ):
+                        missing_bf = (0 if staple_count >= 1 else 1) + (0 if non_staple_count >= 1 else 1)
+                        if missing_bf > remaining_after:
                             return False
-                        if not any(r in {"protein_main", "protein_light", "staple_main"} for r in roles):
+                    else:
+                        has_protein = any(r in {"protein_main", "protein_light", "staple_main"} for r in trial_roles)
+                        has_veg = any(r in _VEG_DISH_ROLES for r in trial_roles) or (
+                            needed_shared == 2 and "soup" in trial_roles
+                        )
+                        missing_main = (0 if has_protein else 1) + (0 if has_veg else 1)
+                        if missing_main > remaining_after:
                             return False
                 if not cand["conflicted_members"]:
                     chosen_shared.append(_candidate_to_dish(cand))
@@ -1096,12 +1093,18 @@ def _repair_and_finalize_week(
                 record_shared_main(prof)
                 return True
 
+            saved_today_keys = set(today_keys)
+            saved_day_veg_mains = set(day_veg_mains)
+            saved_week_main_counts = Counter(week_main_counts)
+
             for fid in proposed_shared_ids:
                 if len(chosen_shared) >= needed_shared:
                     break
                 cand = safe_by_id.get(fid)
                 if cand is not None:
                     try_accept_shared(cand, strict_cross_tier=True, strict_tier_guard=True)
+
+            accepted_from_llm = len(chosen_shared) > 0
 
             # 对缺失槽位按餐次骨架顺位补位；早餐优先 1 轻主食 + 1 轻蛋白（次选配粥凉菜/轻汤），严禁回退午晚大荤池
             if meal_type == "breakfast":
@@ -1158,6 +1161,22 @@ def _repair_and_finalize_week(
                         search_sequence = slot_sequences[1]
                     else:
                         search_sequence = slot_sequences[2]
+                elif profiles_by_id and needed_shared >= 2:
+                    chosen_roles = [
+                        profiles_by_id[d["file_id"]]["dish_role"]
+                        for d in chosen_shared
+                        if d["file_id"] in profiles_by_id
+                    ]
+                    has_protein = any(r in {"protein_main", "protein_light", "staple_main"} for r in chosen_roles)
+                    has_veg = any(r in _VEG_DISH_ROLES for r in chosen_roles) or (
+                        needed_shared == 2 and "soup" in chosen_roles
+                    )
+                    if not has_protein:
+                        search_sequence = slot_sequences[0]
+                    elif not has_veg:
+                        search_sequence = slot_sequences[1]
+                    else:
+                        search_sequence = slot_sequences[slot_idx % len(slot_sequences)]
                 else:
                     search_sequence = slot_sequences[slot_idx % len(slot_sequences)]
                 filled = False
@@ -1200,6 +1219,18 @@ def _repair_and_finalize_week(
                     if filled:
                         break
                 if not filled:
+                    if accepted_from_llm:
+                        # 若大模型局部采纳菜导致本餐后续槽位无法补齐，回滚本餐半成品并从档位池纯净重排该餐
+                        chosen_shared.clear()
+                        chosen_alts.clear()
+                        today_keys.clear()
+                        today_keys.update(saved_today_keys)
+                        day_veg_mains.clear()
+                        day_veg_mains.update(saved_day_veg_mains)
+                        week_main_counts.clear()
+                        week_main_counts.update(saved_week_main_counts)
+                        accepted_from_llm = False
+                        continue
                     raise HealthVisionError(
                         "exclusive_menu_insufficient",
                         f"第{day_no}天{meal_type}缺少足够的不重样合规菜谱，请扩充菜谱库或调整限制后重试。",
