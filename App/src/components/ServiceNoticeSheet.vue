@@ -11,7 +11,7 @@ function confirm(){if(checked.value)emit('confirm')}
  <Teleport to="body">
  <!-- #endif -->
  <!-- #ifdef MP-WEIXIN -->
- <root-portal :enable="true">
+ <root-portal v-if="open&&document" :enable="true">
  <!-- #endif -->
  <view v-if="open&&document" class="notice-mask" @tap.self="$emit('close')" @touchmove.stop.prevent>
   <view class="notice-sheet" role="dialog" aria-modal="true" :aria-label="document.title" @tap.stop>

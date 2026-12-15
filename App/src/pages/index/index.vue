@@ -95,7 +95,7 @@ function phoneLogin() {
     randomKey: () => 'phone-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2) + '-' + Math.random().toString(36).slice(2),
     resolveEntry: resolveAppEntry,
     navigate: url => new Promise((resolve,reject) => uni.reLaunch({url,success:resolve,fail:reject})),
-    update: state => { if(['SERVICE_NOTICE_CHANGED','SERVICE_NOTICE_REQUIRED'].includes(state.failureCode))refreshRejectedNotice();loggingIn.value=state.busy;loginError.value=state.error;phoneUncertain.value=state.uncertain;awaitingPhoneAuthorization.value=state.awaitingAuthorization;if(state.needsAuthorization)needsPhoneAuthorization.value=true },
+    update: state => { if(['SERVICE_NOTICE_CHANGED','SERVICE_NOTICE_REQUIRED'].includes(state.failureCode))refreshRejectedNotice();loggingIn.value=state.busy;if(state.error||noticeDocument.value)loginError.value=state.error;phoneUncertain.value=state.uncertain;awaitingPhoneAuthorization.value=state.awaitingAuthorization;if(state.needsAuthorization)needsPhoneAuthorization.value=true },
   })
   return phoneFlow
 }
