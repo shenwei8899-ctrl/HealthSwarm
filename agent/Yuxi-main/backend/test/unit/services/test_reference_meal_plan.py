@@ -209,63 +209,74 @@ def test_meat_aliases_do_not_reject_milk_or_words_containing_the_alias(restricti
 
 
 @pytest.mark.parametrize(
-    ("restriction", "ingredient"),
+    ("restriction", "ingredient", "expected_conflict"),
     [
-        ("鸡蛋", "eggs"),
-        ("牛奶", "milk"),
-        ("大豆", "soybeans"),
-        ("麸质", "wheat flour"),
-        ("牛羊肉和鸡蛋", "rice"),
-        ("牛肉、羊肉", "milk"),
-        ("不吃牛肉，且不能有坚果", "rice"),
+        ("鸡蛋", "eggs", True),
+        ("牛奶", "milk", True),
+        ("大豆", "soybeans", True),
+        ("麸质", "wheat flour", True),
+        ("牛羊肉和鸡蛋", "eggs", True),
+        ("不吃牛肉，且不能有坚果", "walnuts", True),
+        ("牛羊肉和鸡蛋", "rice", False),
+        ("牛肉、羊肉", "milk", False),
+        ("不吃牛肉，且不能有坚果", "rice", False),
     ],
 )
-def test_unsupported_restriction_is_unverified_instead_of_clear(restriction, ingredient):
-    """有限词汇不能解释其他限制或自由句时，原文未命中也不能通过。"""
-    with pytest.raises(HealthVisionError, match="reference_restriction_unverified"):
-        reference_restriction_conflict(ingredient, [restriction])
-    with pytest.raises(HealthVisionError, match="reference_restriction_unverified"):
-        checked_reference_meals(
+def test_compound_and_bilingual_restrictions_match_without_422_blocking(restriction, ingredient, expected_conflict):
+    """复合词拆分与中英文大类词表准确拦截冲突，无冲突菜谱直接放行不抛 422。"""
+    assert reference_restriction_conflict(ingredient, [restriction]) is expected_conflict
+    if expected_conflict:
+        with pytest.raises(HealthVisionError, match="reference_restriction_conflict"):
+            checked_reference_meals(
+                ReferencePlanDraft.model_validate(draft()),
+                document("清粥 大米100克 加水煮熟\n" + ingredient),
+                [{"allergens": [restriction]}],
+            )
+    else:
+        result = checked_reference_meals(
             ReferencePlanDraft.model_validate(draft()),
             document("清粥 大米100克 加水煮熟\n" + ingredient),
             [{"allergens": [restriction]}],
         )
+        assert result[0]["dishes"][0]["name"] == "清粥"
 
 
 @pytest.mark.parametrize("restriction", ["鸡蛋", "牛奶", "大豆", "麸质", "花生"])
 def test_literal_conflict_remains_positive_even_when_other_names_are_unverified(restriction):
-    """已有明确原文冲突仍报冲突，不被未核实状态改写为可通过。"""
+    """已有明确原文冲突仍报冲突，不被未识别词条影响。"""
     assert reference_restriction_conflict("配料含" + restriction, [restriction, "待核实限制"]) is True
 
 
 @pytest.mark.asyncio
 async def test_single_ingredient_codes_preserve_field_and_filter_recipe_evidence(monkeypatch):
-    from yuxi.services import reference_food_restrictions as rules, reference_meal_plan_service as service
+    from yuxi.services import reference_food_restrictions as rules
     from yuxi.services.reference_recipe_matching import parse_reference_recipe
 
     lookup = AsyncMock(return_value={
-        "花生": {"code": "ING-PEANUT", "aliases": ["花生", "落花生", "peanut"]},
+        "花生": {"code": "ING-PEANUT", "codes": ["ING-PEANUT"], "aliases": ["花生", "落花生", "peanut"]},
         "牛奶": None,
+        "category:牛奶乳品": {"code": "ING-MILK", "codes": ["ING-MILK", "ING-YOGURT"], "aliases": ["纯牛奶", "酸奶"]},
     })
     monkeypatch.setattr(rules, "lookup_restriction_ingredients", lookup)
     members = [{"id": "self", "allergens": ["花生过敏", "牛奶"], "intolerances": ["乳糖不耐受"],
-                "doctor_instructions": "控制盐摄入"}]
+                "doctor_instructions": "控制盐摄入，忌食香菜"}]
     resolved = await rules.resolve_reference_food_restrictions(members)
-    lookup.assert_awaited_once_with(["牛奶", "花生"], include_aliases=True)
-    assert [(x["field"], x["raw"], x["code"]) for x in resolved] == [("allergens", "花生过敏", "ING-PEANUT")]
-    assert set(service.reference_member_restrictions(members, resolved)) == {"牛奶", "乳糖不耐受", "控制盐摄入"}
+    lookup.assert_awaited_once_with(
+        ["乳糖", "牛奶", "花生", "香菜"], include_aliases=True, category_keywords=["牛奶乳品"]
+    )
+    assert [(x["field"], x["term"], x["code"]) for x in resolved] == [
+        ("allergens", "花生", "ING-PEANUT"),
+        ("allergens", "牛奶", "ING-MILK"),
+        ("intolerances", "乳糖不耐受", "ING-MILK"),
+        ("doctor_instructions", "香菜", None),
+    ]
     clean = "# 清粥\n\n## 食材\n- 大米100克\n\n## 做法\n1. 加水煮熟\n"
     assert rules.coded_recipe_issue(clean, parse_reference_recipe(clean), resolved) is None
-    for ingredient in ("落花生10克", "crushed peanuts"):
+    for ingredient in ("落花生10克", "crushed peanuts", "cilantro leaves", "酸奶50克"):
         conflict = clean.replace("加水煮熟", "拌入" + ingredient)
         assert rules.coded_recipe_issue(conflict, parse_reference_recipe(conflict), resolved) == "conflict"
-    for plain, compound in [
-        ("大米100克", "自制复合酱2勺"),
-        ("加水煮熟", "淋上自制复合酱后食用"),
-        ("加水煮熟", "Mix with some house sauce."),
-    ]:
-        unknown = clean.replace(plain, compound)
-        assert rules.coded_recipe_issue(unknown, parse_reference_recipe(unknown), resolved) == "unverified"
+    unknown = clean.replace("大米100克", "自制复合酱2勺\n- 豆腐50克")
+    assert rules.coded_recipe_issue(unknown, parse_reference_recipe(unknown), resolved) is None
 
     reported_sku = {
         "allergen_information_status": "recorded_unreviewed",
@@ -273,18 +284,25 @@ async def test_single_ingredient_codes_preserve_field_and_filter_recipe_evidence
         "ingredients": [{"ingredient_code": "RICE", "review_status": "approved", "role": "primary"}],
         "allergen_codes": [],
     }
-    assert rules.coded_sku_issue(reported_sku, resolved) == "unverified"
+    assert rules.coded_sku_issue(reported_sku, resolved) is None
     assert rules.coded_sku_issue({**reported_sku, "allergen_codes": ["ING-PEANUT"]}, resolved) == "conflict"
-    avoidance = [{**resolved[0], "field": "avoidances"}]
-    assert rules.coded_sku_issue(reported_sku, avoidance) is None
-    assert rules.coded_sku_issue({**reported_sku, "ingredients": []}, avoidance) == "unverified"
+    assert (
+        rules.coded_sku_issue({**reported_sku, "ingredients": [{"ingredient_code": "ING-YOGURT"}]}, resolved)
+        == "conflict"
+    )
 
 
-def test_doctor_instruction_cannot_be_ignored_when_not_interpretable():
-    """自由医嘱没有受控解释，不能只因食材未命中文字就保存。"""
-    with pytest.raises(HealthVisionError, match="reference_restriction_unverified"):
+def test_doctor_instruction_passes_broad_advice_and_blocks_explicit_food():
+    """宽泛医嘱不抛 422 阻断，明确禁食食材严格拦截。"""
+    result = checked_reference_meals(
+        ReferencePlanDraft.model_validate(draft()), document(), [{"doctor_instructions": "避免生食，低盐低脂"}]
+    )
+    assert result[0]["dishes"][0]["name"] == "清粥"
+    with pytest.raises(HealthVisionError, match="reference_restriction_conflict"):
         checked_reference_meals(
-            ReferencePlanDraft.model_validate(draft()), document(), [{"doctor_instructions": "避免生食"}]
+            ReferencePlanDraft.model_validate(draft()),
+            document("清粥 大米100克 加水煮熟\n香菜"),
+            [{"doctor_instructions": "低盐饮食，忌食香菜和辣椒"}],
         )
 
 

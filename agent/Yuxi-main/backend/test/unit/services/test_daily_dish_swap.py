@@ -51,6 +51,7 @@ def test_restriction_and_occupied_dishes_are_excluded():
         == "清蒸鸡肉"
     )
     assert rank_candidates({"name": "菠菜"}, documents(["炒西兰花"]), [], ["低钾饮食"], policy())[0]["dish"]["name"] == "炒西兰花"
+    assert rank_candidates({"name": "菠菜"}, documents(["蒜蓉西兰花"]), [], ["不吃葱蒜"], policy()) == []
 
 
 def test_unknown_type_and_time_stay_unknown():
@@ -663,3 +664,94 @@ async def test_current_product_catalog_caches_grouped_snapshot_until_version_cha
     assert third["version"] == "v2" and third["items"][0]["product_id"] == "p2"
     assert count_group.call_count == 2
     commerce.reset_catalog_cache()
+
+
+@pytest.mark.asyncio
+async def test_plan_candidates_skips_execution_locked_meals_without_origin(monkeypatch):
+    """已锁餐次的归档快照不含 origin 时，候选读取安全返回空列表而不报错。"""
+    from yuxi.services import daily_commerce_service as commerce
+    from yuxi.services import daily_dish_swap_service as swap
+    from yuxi.services import reference_recipe_index as index
+
+    swap.reset_swap_caches()
+    monkeypatch.setattr(index, "reference_recipe_rows", AsyncMock(return_value=[]))
+    monkeypatch.setattr(index, "prepare_reference_documents", lambda _, **kwargs: [])
+    monkeypatch.setattr(commerce, "current_product_catalog", AsyncMock(return_value={"items": []}))
+    plan = {
+        "date": "2026-12-01",
+        "version": 1,
+        "roster": {"lunch": {"execution_locked": True}},
+        "meals": [
+            {
+                "meal_type": "lunch",
+                "members": [{"id": "m1"}],
+                "meal": {"dishes": [{"dish_key": "d1", "name": "清炒菠菜"}]},
+            }
+        ],
+    }
+    result = await swap.plan_candidates(None, "actor", "family", plan)
+    assert result == [{"meal_type": "lunch", "dishes": []}]
+    swap.reset_swap_caches()
+
+
+def test_expanded_recipe_kind_with_separate_egg_category_and_non_meal_guards():
+    """扩充词表、独立蛋类、食材兜底与调料/饮品防误杀规则均按预期工作。"""
+    # 荤菜（部位词、水产词、菜名文艺但食材含肉）
+    assert recipe_kind("黄豆炖猪蹄", ["猪蹄 500克", "黄豆 100克"]) == "荤菜"
+    assert recipe_kind("红烧猪蹄", ["猪蹄 2根"]) == "荤菜"
+    assert recipe_kind("腐乳肉", ["带皮五花肉 400克"]) == "荤菜"
+    assert recipe_kind("香草烤纽约客牛排", ["牛排 1块"]) == "荤菜"
+    assert recipe_kind("芝麻肘子", ["肘子 二斤"]) == "荤菜"
+    assert recipe_kind("余甘子子排", ["排骨 300克"]) == "荤菜"
+    assert recipe_kind("葱烧海参", ["海参 4个"]) == "荤菜"
+    assert recipe_kind("蛤蛎蒸蛋", ["蛤蛎 100克", "鸡蛋 2个"]) == "荤菜"
+    assert recipe_kind("家常一锅香", ["五花肉 200克", "土豆 1个"]) == "荤菜"
+
+    # 独立蛋类（方案 A：不与红烧猪蹄等硬菜混换）
+    assert recipe_kind("水煮蛋", ["鸡蛋 2个"]) == "蛋类"
+    assert recipe_kind("番茄炒蛋", ["西红柿 2个", "鸡蛋 3个"]) == "蛋类"
+    assert recipe_kind("便携式班尼迪克蛋", ["鸡蛋 2个", "奶油奶酪 2汤匙"]) == "蛋类"
+    assert recipe_kind("清蒸蛋羹", ["鸡蛋 2个", "温水 100毫升"]) == "蛋类"
+    egg_docs = prepare_reference_documents(
+        [
+            ("1", "kb", "番茄炒蛋.md", "h1", "c1", "# 番茄炒蛋\n## 食材\n- 鸡蛋 2个\n- 番茄 1个\n## 做法\n- 炒熟。\n"),
+            ("2", "kb", "红烧猪蹄.md", "h2", "c2", "# 红烧猪蹄\n## 食材\n- 猪蹄 500克\n## 做法\n- 炖熟。\n"),
+            ("3", "kb", "清蒸蛋羹.md", "h3", "c3", "# 清蒸蛋羹\n## 食材\n- 鸡蛋 2个\n## 做法\n- 蒸熟。\n"),
+        ]
+    )
+    egg_swaps = rank_candidates({"name": "水煮蛋", "ingredients": ["鸡蛋 2个"]}, egg_docs, [], [], policy())
+    assert {c["dish"]["name"] for c in egg_swaps} == {"番茄炒蛋", "清蒸蛋羹"}
+
+    # 素菜与调料/菇类防误杀
+    assert recipe_kind("素炒三丝", ["土豆 1个", "胡萝卜 1根", "青椒 1个"]) == "素菜"
+    assert recipe_kind("蚝油生菜", ["生菜 300克", "蚝油 1勺", "鸡精 少许"]) == "素菜"
+    assert recipe_kind("清炒海鲜菇", ["海鲜菇 200克", "鸡腿菇 100克"]) == "素菜"
+    assert recipe_kind("红烧素鸡", ["素鸡 200克", "酱油 1勺"]) == "素菜"
+    assert recipe_kind("家常风味", ["土豆 200克", "胡萝卜 100克"]) == "素菜"
+
+    # 主食
+    assert recipe_kind("陕西油泼面", ["宽面 150克", "葱 1根"]) == "主食"
+    assert recipe_kind("牡蛎面线", ["红心面线 1把", "牡蛎 100克"]) == "主食"
+    assert recipe_kind("蒸花卷", ["花卷 3个"]) == "主食"
+    assert recipe_kind("黄精蒸紫薯", ["紫薯 100克"]) == "主食"
+
+    # 非正餐条目（酱料、调味油、酒水、饮品、甜品冻）必须保持 None
+    for non_meal in (
+        ("糖醋汁", ["清水 50毫升", "白糖 30克"]),
+        ("葱油", ["油 200克", "葱 80克"]),
+        ("油泼辣子", ["干辣椒面 100克"]),
+        ("烧烤酱（堪萨斯城风味）", ["番茄酱 1杯"]),
+        ("墨西哥调味料", ["辣椒粉 半杯"]),
+        ("长岛冰茶", ["金酒 15毫升"]),
+        ("金菲士", ["金酒 30毫升", "苏打水 1罐"]),
+        ("黄芪橘皮饮", ["黄芪 10克"]),
+        ("橙子柠檬青柠苏打漂浮饮", ["橙汁 235毫升"]),
+        ("牛油果椰子奶昔", ["牛油果 1个", "蜂蜜 1勺"]),
+        ("清甜红薯糖水", ["红薯 300克", "冰糖 50克"]),
+        ("酸奶意式奶冻", ["淡奶油 200克", "原味酸奶 250克"]),
+        ("烤蛋奶冻", ["鸡蛋 4个", "细砂糖 120克"]),
+        ("芭乐冻", ["芭乐汁 1000克"]),
+        ("糖渍杏", ["杏干 10颗"]),
+        ("尼日利亚可可爆米花", ["可可爆米花谷物 50克"]),
+    ):
+        assert recipe_kind(*non_meal) is None, non_meal
