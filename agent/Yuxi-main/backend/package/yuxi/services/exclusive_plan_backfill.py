@@ -10,8 +10,9 @@ from yuxi.services.exclusive_plan_service import PREVIEW_POLICY, start_exclusive
 from yuxi.services.exclusive_plan_types import ExclusivePlanInput
 from yuxi.services.health_vision_types import HealthVisionError
 from yuxi.services.miniapp_profile_types import miniapp_onboarding_ready
+from yuxi.services.service_notice_service import NOTICE_HASH, NOTICE_VERSION
 from yuxi.storage.postgres.manager import pg_manager
-from yuxi.storage.postgres.models_business import FamilyArchive, FamilyMember
+from yuxi.storage.postgres.models_business import FamilyArchive, FamilyMember, ServiceNoticeAcknowledgement
 from yuxi.storage.postgres.models_health import HealthExclusivePlanGroup
 
 PAGE_SIZE = 50
@@ -57,7 +58,12 @@ async def prepare_missing_exclusive_plans(ctx):
 
 
 async def eligible_owners(cursor):
-    """已确认本人档案是补跑依据，实际生成仍校验该家庭全部就餐成员。"""
+    """已确认本人档案且已同意当前服务声明是补跑依据，实际生成仍校验该家庭全部就餐成员。"""
+    acknowledged = select(ServiceNoticeAcknowledgement.actor_uid).where(
+        ServiceNoticeAcknowledgement.actor_uid == FamilyArchive.owner_uid,
+        ServiceNoticeAcknowledgement.notice_version == NOTICE_VERSION,
+        ServiceNoticeAcknowledgement.content_hash == NOTICE_HASH,
+    )
     existing = select(HealthExclusivePlanGroup.id).where(
         HealthExclusivePlanGroup.actor_uid == FamilyArchive.owner_uid,
         HealthExclusivePlanGroup.family_id == FamilyArchive.id,
@@ -85,6 +91,7 @@ async def eligible_owners(cursor):
                     FamilyArchive.archived_at.is_(None),
                     FamilyMember.is_active.is_(True),
                     FamilyMember.confirmed_version == FamilyMember.version,
+                    acknowledged.exists(),
                     ~existing.exists(),
                 )
                 .order_by(FamilyArchive.id)

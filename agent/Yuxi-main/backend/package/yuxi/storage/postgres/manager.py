@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from psycopg_pool import AsyncConnectionPool
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from yuxi.config import get_int_env
 from yuxi.storage.postgres.models_business import (
@@ -325,6 +326,23 @@ RUNTIME_SCOPE_SCHEMA_STATEMENTS = (
     END $$
     """,
 )
+
+
+def _is_expected_business_exception(exc: Exception) -> bool:
+    """区分预期 4xx 业务/HTTP 拦截与真实数据库或服务端异常，避免事务回滚误记为 PG ERROR。"""
+    if isinstance(exc, SQLAlchemyError):
+        return False
+    mro = type(exc).__mro__
+    if any(base.__name__ == "HTTPException" and base.__module__.startswith(("fastapi", "starlette")) for base in mro):
+        status = getattr(exc, "status_code", None)
+        return isinstance(status, int) and 400 <= status < 500
+    if any(
+        base.__name__ == "HealthVisionError" and base.__module__ == "yuxi.services.health_vision_types"
+        for base in mro
+    ):
+        status = getattr(exc, "status", None)
+        return isinstance(status, int) and 400 <= status < 500
+    return False
 
 
 class PostgresManager(metaclass=SingletonMeta):
@@ -1619,7 +1637,10 @@ class PostgresManager(metaclass=SingletonMeta):
             await session.commit()
         except Exception as e:
             await session.rollback()
-            logger.error("PostgreSQL async operation failed: %s", type(e).__name__)
+            if _is_expected_business_exception(e):
+                logger.debug("PostgreSQL async session rolled back on business exception: {}", type(e).__name__)
+            else:
+                logger.error("PostgreSQL async operation failed: {}", type(e).__name__)
             raise
         finally:
             await session.close()

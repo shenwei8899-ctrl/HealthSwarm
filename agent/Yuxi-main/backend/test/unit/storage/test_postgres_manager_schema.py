@@ -332,3 +332,79 @@ async def test_ensure_knowledge_schema_rebuilds_vectors_for_incomplete_legacy_ch
     assert "mention.entity_id = entity.entity_id AND chunk.graph_indexed IS NOT TRUE" in statements
     assert "mention.triple_id = triple.triple_id AND chunk.graph_indexed IS NOT TRUE" in statements
     assert "THEN 'pending' ELSE 'indexed'" in statements
+
+
+class _DummyAsyncSession:
+    def __init__(self):
+        self.committed = False
+        self.rolled_back = False
+        self.closed = False
+
+    async def commit(self):
+        self.committed = True
+
+    async def rollback(self):
+        self.rolled_back = True
+
+    async def close(self):
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_async_session_context_logs_4xx_business_exceptions_at_debug_and_formats_real_errors(monkeypatch):
+    """预期 4xx 业务拦截回滚仅记 debug；真实 DB/5xx/未知异常正确格式化类名记 error 且不泄露正文。"""
+    from fastapi import HTTPException
+    from sqlalchemy.exc import OperationalError
+    import yuxi.storage.postgres.manager as manager_mod
+    from yuxi.services.health_vision_types import HealthVisionError
+
+    manager = PostgresManager()
+    sessions: list[_DummyAsyncSession] = []
+
+    def make_session():
+        s = _DummyAsyncSession()
+        sessions.append(s)
+        return s
+
+    monkeypatch.setattr(manager, "initialize", lambda: None)
+    monkeypatch.setattr(manager, "AsyncSession", make_session)
+
+    records: list[tuple[str, str]] = []
+    sink_id = manager_mod.logger.add(lambda msg: records.append((msg.record["level"].name, msg.record["message"])))
+    try:
+        with pytest.raises(HTTPException):
+            async with manager.get_async_session_context():
+                raise HTTPException(403, {"code": "SERVICE_NOTICE_REQUIRED", "message": "secret-detail"})
+        assert sessions[-1].rolled_back and sessions[-1].closed and not sessions[-1].committed
+
+        with pytest.raises(HealthVisionError):
+            async with manager.get_async_session_context():
+                raise HealthVisionError("source_invalidated", "家庭科普资料已删除", 410)
+        assert sessions[-1].rolled_back and sessions[-1].closed
+
+        with pytest.raises(HTTPException):
+            async with manager.get_async_session_context():
+                raise HTTPException(503, "backend-overloaded-detail")
+
+        with pytest.raises(HealthVisionError):
+            async with manager.get_async_session_context():
+                raise HealthVisionError("provider_failed", "sensitive-upstream", 502)
+
+        with pytest.raises(OperationalError):
+            async with manager.get_async_session_context():
+                raise OperationalError("SELECT 1", {}, Exception("sensitive-db-password"))
+    finally:
+        manager_mod.logger.remove(sink_id)
+
+    debug_msgs = [msg for level, msg in records if level == "DEBUG"]
+    error_msgs = [msg for level, msg in records if level == "ERROR"]
+
+    assert "PostgreSQL async session rolled back on business exception: HTTPException" in debug_msgs
+    assert "PostgreSQL async session rolled back on business exception: HealthVisionError" in debug_msgs
+    assert error_msgs == [
+        "PostgreSQL async operation failed: HTTPException",
+        "PostgreSQL async operation failed: HealthVisionError",
+        "PostgreSQL async operation failed: OperationalError",
+    ]
+    assert all("%s" not in msg for _, msg in records)
+    assert all("secret-detail" not in msg and "sensitive-db-password" not in msg for _, msg in records)
