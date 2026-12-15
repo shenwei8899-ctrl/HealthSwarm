@@ -2240,3 +2240,67 @@ def test_catalog_model_projection_keeps_ingredients_and_audit_intact():
             {"product_id": "c", "product_name": "黄油"}, {"product_id": "d", "product_name": "黄油乙"},
         ]},
     ]
+
+
+@pytest.mark.asyncio
+async def test_reference_menu_allows_save_after_full_menu_plus_extra_reads():
+    """读完一套完整备选菜单后再多读其他套备选菜谱时，不强制拦截为 read_reference_recipe，放行保存。"""
+    from yuxi.agents.buildin.health_meal_planner.graph import ReferenceContextMiddleware
+
+    messages = [
+        human(),
+        receipt(
+            name="get_reference_plan_context",
+            content=json.dumps({
+                "sources": {"recipe_source": "recipe_catalog"},
+                "restriction_verification": {"status": "verified"},
+                "meal_targets": {"lunch": {}},
+            }),
+        ),
+        receipt(
+            name="search_reference_recipes",
+            content=json.dumps({
+                "items": [
+                    {"file_id": "pg:d1", "chunk_id": "recipe_catalog"},
+                    {"file_id": "pg:d2", "chunk_id": "recipe_catalog"},
+                    {"file_id": "pg:d3", "chunk_id": "recipe_catalog"},
+                    {"file_id": "pg:d4", "chunk_id": "recipe_catalog"},
+                ],
+                "menus": [
+                    [{"meal_type": "lunch", "dishes": [
+                        {"file_id": "pg:d1", "chunk_id": "recipe_catalog"},
+                        {"file_id": "pg:d2", "chunk_id": "recipe_catalog"},
+                    ]}],
+                    [{"meal_type": "lunch", "dishes": [
+                        {"file_id": "pg:d1", "chunk_id": "recipe_catalog"},
+                        {"file_id": "pg:d3", "chunk_id": "recipe_catalog"},
+                        {"file_id": "pg:d4", "chunk_id": "recipe_catalog"},
+                    ]}],
+                ],
+            }),
+        ),
+        receipt(
+            name="read_reference_recipe",
+            content=json.dumps({"items": [
+                {"file_id": "pg:d1", "chunk_id": "recipe_catalog"},
+                {"file_id": "pg:d2", "chunk_id": "recipe_catalog"},
+            ]}),
+        ),
+        receipt(
+            name="read_reference_recipe",
+            content=json.dumps({"items": [{"file_id": "pg:d3", "chunk_id": "recipe_catalog"}]}),
+        ),
+    ]
+    save_call = AIMessage(
+        content="",
+        tool_calls=[{"id": "save-1", "name": "save_reference_meal_plan", "args": SAVE_ARGS}],
+    )
+    handler = AsyncMock(return_value=ModelResponse(result=[save_call]))
+
+    response = await ReferenceContextMiddleware().awrap_model_call(request_for(messages), handler)
+
+    assert handler.await_count == 1
+    sent = handler.await_args.args[0]
+    assert {tool.name for tool in sent.tools} == {"read_reference_recipe", "save_reference_meal_plan"}
+    assert sent.tool_choice is None
+    assert response.result == [save_call]

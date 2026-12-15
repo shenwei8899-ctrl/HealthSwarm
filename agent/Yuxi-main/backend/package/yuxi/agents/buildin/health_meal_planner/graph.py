@@ -328,6 +328,9 @@ class ReferenceContextMiddleware(AgentMiddleware):
                 valid_menus.append(list(dict.fromkeys(refs)))
         if not valid_menus:
             return None, []
+        # 只要已有任意一套合法菜单的全部菜谱均已读取，即允许模型直接保存（含读完一套后又多读其他候选菜优化搭配的场景）
+        if opened and any(set(refs) <= opened for refs in valid_menus):
+            return [], []
         # 若模型已经按某一套合法菜单开始打开原谱，锁定该套并续读其剩余菜谱
         if opened:
             for refs in valid_menus:

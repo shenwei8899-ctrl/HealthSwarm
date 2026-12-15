@@ -591,6 +591,51 @@ def test_planner_middleware_allows_agent_choice_across_menus_and_locks_selected_
     assert next_batches == [next_missing]
 
 
+def test_planner_middleware_stops_forcing_reads_after_one_menu_completed_plus_extra_reads():
+    """模型读齐某套完整菜单后，为优化搭配再多读其他备选菜谱时，不得误拦截保存或强迫读其余套。"""
+    ReferenceContextMiddleware = _load_reference_context_middleware()
+
+    def ref(i):
+        return {"file_id": f"pg:d{i}", "chunk_id": CATALOG_SOURCE}
+
+    search_payload = {
+        "items": [{**ref(i), "name": f"菜{i}"} for i in range(1, 11)],
+        "menus": [
+            [{"meal_type": "lunch", "dishes": [ref(1), ref(2)]}],
+            [{"meal_type": "lunch", "dishes": [ref(1), ref(3), ref(4)]}],
+            [{"meal_type": "lunch", "dishes": [ref(1), ref(5), ref(6)]}],
+        ],
+    }
+    search_msg = ToolMessage(
+        content=json.dumps(search_payload, ensure_ascii=False),
+        name="search_reference_recipes",
+        tool_call_id="call_search",
+        status="success",
+    )
+    # 1. 读完第 1 套完整菜单 {d1, d2}
+    read_menu0 = ToolMessage(
+        content=json.dumps({"items": [ref(1), ref(2)]}),
+        name="read_reference_recipe",
+        tool_call_id="call_read_1",
+        status="success",
+    )
+    assert ReferenceContextMiddleware._reference_menu_missing_options(
+        [search_msg, read_menu0], [search_msg, read_menu0]
+    ) == ([], [])
+
+    # 2. 模型再跨套多读 d3（来自 menu[1]）和 d5（来自 menu[2]），此时 opened={d1,d2,d3,d5} 不是任何单套子集
+    #    但 menu[0] 已完整读齐，仍必须返回 ([], [])，不得强迫继续读 d4 或 d6
+    read_extra = ToolMessage(
+        content=json.dumps({"items": [ref(3), ref(5)]}),
+        name="read_reference_recipe",
+        tool_call_id="call_read_2",
+        status="success",
+    )
+    assert ReferenceContextMiddleware._reference_menu_missing_options(
+        [search_msg, read_menu0, read_extra], [search_msg, read_menu0, read_extra]
+    ) == ([], [])
+
+
 def test_same_reference_document_ignores_profile_and_breakfast_porridge_check():
     from yuxi.services.reference_meal_composition import REFERENCE_MEAL_POLICY_VERSION
     from yuxi.services.reference_meal_plan_service import reference_recipe_check, same_reference_document
