@@ -2,8 +2,8 @@
 import { computed, ref } from 'vue'
 import AppNavBar from '../../components/AppNavBar.vue'
 import AppIcon from '../../components/AppIcon.vue'
-import { visionPermissions } from '../../services/health-vision-client.js'
-import { reportRecognitionError } from '../../services/report-recognition-error.js'
+import { visionPermissions } from './services/health-vision-client.js'
+import { reportRecognitionError } from './services/report-recognition-error.js'
 
 const props = defineProps({ state: Object, files: Array, payload: Object, reason: String, consent: Boolean, previewPath: String, dirty: Boolean,
   selectionOnly: Boolean, draftMember: String, fixedMember: Boolean })

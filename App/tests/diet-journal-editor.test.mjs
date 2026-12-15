@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {journalEditorState,createJournalEditor} from '../src/pages/records/journal-editor.js'
-import {journalPageState,createJournalPageClient} from '../src/services/diet-journal-page.js'
+import {journalPageState,createJournalPageClient} from '../src/pages/records/services/diet-journal-page.js'
 const day='2026-11-25'
 const make=(id,mealType='lunch',member_id='self')=>({id,member_id,source_version:1,snapshot:{meal:{meal_type:mealType,eaten_at:day+'T12:30:00+08:00',photos:[],items:[{item_id:id,name:id,uncertainties:[],grams:null,share_ratio:null,portion_source:'unknown'}]}}})
 function fixture(){

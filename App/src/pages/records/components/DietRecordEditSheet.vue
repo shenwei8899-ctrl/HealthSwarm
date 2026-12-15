@@ -1,7 +1,7 @@
 <script setup>
 defineOptions({ options: { virtualHost: true } })
 import { ref, computed, onUnmounted } from 'vue'
-import { journalMealLabels, coarsePortions, createJournalDraft, syncJournalDraft, journalDraftMeal } from '../../../services/diet-journal-presentation.js'
+import { journalMealLabels, coarsePortions, createJournalDraft, syncJournalDraft, journalDraftMeal } from '../services/diet-journal-presentation.js'
 import {mealTime} from '../../../services/meal-record-entry.js'
 import MealItemPortionFields from '../../../components/MealItemPortionFields.vue'
 import { previewMealPhoto } from '../../../services/health-upload.js'

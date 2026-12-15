@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { journalWeek, createJournalDraft, syncJournalDraft, journalDraftMeal, quantityText } from '../src/services/diet-journal-presentation.js'
-import { journalPageState, createJournalPageClient } from '../src/services/diet-journal-page.js'
+import { journalWeek, createJournalDraft, syncJournalDraft, journalDraftMeal, quantityText } from '../src/pages/records/services/diet-journal-presentation.js'
+import { journalPageState, createJournalPageClient } from '../src/pages/records/services/diet-journal-page.js'
 
 const record = () => ({ id: 'record', member_id: 'self', source_version: 2, snapshot: { meal: {
   meal_type: 'lunch', eaten_at: '2026-11-23T04:30:00Z', photos: [{upload_id:'original-photo'}], items: [

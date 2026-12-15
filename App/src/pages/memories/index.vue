@@ -1,5 +1,5 @@
 <script setup>
-import CloudMemories from '../../components/CloudMemories.vue'
+import CloudMemories from './components/CloudMemories.vue'
 import { isMockMode } from '../../services/config.js'
 import AppNavBar from '../../components/AppNavBar.vue'
 import { ref } from 'vue'

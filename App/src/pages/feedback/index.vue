@@ -1,9 +1,9 @@
 <script setup>
-import CloudDietFeedback from '../../components/CloudDietFeedback.vue'
+import CloudDietFeedback from './components/CloudDietFeedback.vue'
 import { isMockMode } from '../../services/config.js'
 import AppNavBar from '../../components/AppNavBar.vue'
 import { computed,ref,watch } from 'vue'
-import { nutritionFeedback } from '../../services/nutrition-feedback.js'
+import { nutritionFeedback } from './services/nutrition-feedback.js'
 import { onShow,onUnload } from '@dcloudio/uni-app'
 import { backHome,getProfile,getRecords } from '../../utils/profile.js'
 import { confirmedFor,recordsOn,vegetableTrend } from '../../utils/feedback.js'

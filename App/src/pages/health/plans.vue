@@ -2,9 +2,9 @@
 import { computed, reactive, ref } from 'vue'
 import { onLoad, onShow, onHide, onUnload, onBackPress } from '@dcloudio/uni-app'
 import AppNavBar from '../../components/AppNavBar.vue'
-import { createHealthPlanClient, healthPlanState } from '../../services/health-plan-client.js'
-import { archiveCard, archiveDate, plannedGrams } from '../../services/meal-archive-presentation.js'
-import { createMealArchiveClient, mealArchiveState } from '../../services/meal-archive-client.js'
+import { createHealthPlanClient, healthPlanState } from './services/health-plan-client.js'
+import { archiveCard, archiveDate, plannedGrams } from './services/meal-archive-presentation.js'
+import { createMealArchiveClient, mealArchiveState } from './services/meal-archive-client.js'
 import { dishTitle } from '../../utils/meal-presentation.js'
 import CookingGuide from '../../components/CookingGuide.vue'
 import MealArchiveCard from './components/MealArchiveCard.vue'
@@ -223,3 +223,4 @@ function chat() { if (!locked.value) uni.navigateTo({ url: '/pages/chat/index' }
 .mra-review{border-top:1rpx solid #eef1f6}.mra-review-toggle{display:flex;align-items:center;justify-content:space-between;gap:20rpx;width:100%;min-height:100rpx;padding:28rpx 0;text-align:left;font-size:27rpx}.mra-review-toggle .mra-caption{margin-top:10rpx}.mra-review-toggle>text{flex-shrink:0;color:#788aa6;font-size:23rpx}.mra-review-body{display:flex;flex-direction:column;gap:16rpx}.mra-review-body .mra-primary{justify-content:center;margin-top:18rpx}.mra-replace{display:flex;align-items:center;gap:12rpx;font-size:25rpx}
 @media(max-width:350px){.meal-archive{padding-left:28rpx;padding-right:28rpx}.mra-heading{font-size:48rpx}.mra-card{padding:42rpx 34rpx}.mra-meal-row{gap:20rpx;font-size:25rpx}.mra-section-title{font-size:37rpx}}
 </style>
+

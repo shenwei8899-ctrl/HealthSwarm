@@ -1,6 +1,6 @@
 <script setup>
 import { reactive, nextTick, onUnmounted } from 'vue'
-import { planTierNames, planTierReferencePrices, planTierReferenceRanges } from '../services/exclusive-plan-flow.js'
+import { planTierNames, planTierReferencePrices, planTierReferenceRanges } from '../../../services/exclusive-plan-flow.js'
 
 defineProps({ plans: { type: Array, default: () => [] }, disabled: Boolean, actionLabel: { type: String, default: '查看计划' } })
 const emit = defineEmits(['detail'])

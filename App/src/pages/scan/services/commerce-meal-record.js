@@ -1,4 +1,4 @@
-import { confirmPortionDraft } from '../utils/scan-portions.js'
+import { confirmPortionDraft } from '../../../utils/scan-portions.js'
 
 // A manual intake record keeps order provenance without claiming photo analysis.
 export function makeCommerceMealRecord(context, draft, { id, photoPath = null, createdAt = new Date().toISOString() }) {

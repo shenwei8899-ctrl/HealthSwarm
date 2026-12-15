@@ -1,12 +1,12 @@
 <script setup>
-import CookingGuide from './CookingGuide.vue'
+import CookingGuide from '../../../components/CookingGuide.vue'
 import { ref, onMounted, onUnmounted } from 'vue'
 import { onShow, onHide } from '@dcloudio/uni-app'
-import AppNavBar from './AppNavBar.vue'
-import DishNutritionCard from './DishNutritionCard.vue'
-import { request } from '../services/request.js'
-import { getSession } from '../services/session.js'
-import { storageContext } from '../services/storage.js'
+import AppNavBar from '../../../components/AppNavBar.vue'
+import DishNutritionCard from '../../../components/DishNutritionCard.vue'
+import { request } from '../../../services/request.js'
+import { getSession } from '../../../services/session.js'
+import { storageContext } from '../../../services/storage.js'
 const props=defineProps({route:Object})
 const dish=ref(null),error=ref(''),busy=ref(false)
 let alive=true,revision=0,loading=null,scope=storageContext()

@@ -7,7 +7,7 @@ const requestId='33333333-3333-4333-8333-333333333333'
 function storage(){const values=new Map();return {getStorageSync:key=>values.get(key),setStorageSync:(key,value)=>values.set(key,value)}}
 function mount(file,fields,extras){
  const hooks={},deps={ref,onShow:fn=>hooks.show=fn,onHide:fn=>hooks.hide=fn,onUnload:fn=>hooks.unload=fn,...extras}
- const source=readFileSync(new URL('../src/components/'+file,import.meta.url),'utf8').match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .*$/gm,'')
+ const source=readFileSync(new URL('../src/pages/memories/components/'+file,import.meta.url),'utf8').match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .*$/gm,'')
  const scope=effectScope(),page=scope.run(()=>new Function('deps',`const {${Object.keys(deps).join(',')}}=deps;${source};return {${fields}}`)(deps))
  return {...page,dispose(){hooks.unload?.();scope.stop()}}
 }
@@ -25,7 +25,7 @@ test('memory page lists account memories across subjects and keeps archived reco
   assert.deepEqual(calls,['/api/health/v1/memory'])
   assert.equal(p.memories.value.length,2)
   const Vue=await import('vue'),{renderToString}=await import('vue/server-renderer')
-  const template=parseSfc(readFileSync(new URL('../src/components/CloudMemories.vue',import.meta.url),'utf8')).descriptor.template.content
+  const template=parseSfc(readFileSync(new URL('../src/pages/memories/components/CloudMemories.vue',import.meta.url),'utf8')).descriptor.template.content
   const render=Vue.compile(template)
   const html=await renderToString(Vue.createSSRApp({setup:()=>p,render,components:{AppNavBar:{setup:(_,ctx)=>()=>Vue.h('view',ctx.slots.default?.())}}}))
   assert.match(html,/妈妈/);assert.match(html,/爸爸/)

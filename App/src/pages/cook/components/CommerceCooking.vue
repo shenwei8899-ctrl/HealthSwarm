@@ -1,11 +1,11 @@
 <script setup>
-import CookingGuide from './CookingGuide.vue'
+import CookingGuide from '../../../components/CookingGuide.vue'
 import { ref, computed, onMounted } from 'vue'
 import { onShow } from '@dcloudio/uni-app'
-import AppNavBar from './AppNavBar.vue'
-import FlowRibbon from './FlowRibbon.vue'
-import { commerce } from '../services/commerce.js'
-import { useCommercePage } from '../services/commerce-page.js'
+import AppNavBar from '../../../components/AppNavBar.vue'
+import FlowRibbon from '../../../components/FlowRibbon.vue'
+import { commerce } from '../../../services/commerce.js'
+import { useCommercePage } from '../../../services/commerce-page.js'
 const props=defineProps({ id:{type:String,required:true} })
 const context=ref(null),selected=ref('')
 const {busy,error,run}=useCommercePage(()=>{context.value=null;selected.value=''})

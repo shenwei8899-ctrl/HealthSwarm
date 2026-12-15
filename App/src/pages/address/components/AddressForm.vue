@@ -2,7 +2,7 @@
 import { computed, ref, onMounted } from 'vue'
 import { onShow, onBackPress } from '@dcloudio/uni-app'
 import AppNavBar from '../../../components/AppNavBar.vue'
-import { addressApi } from '../../../services/address-api.js'
+import { addressApi } from '../services/address-api.js'
 import { addressPayload, addressErrors, regionColumns, regionIndices } from '../../../services/address-model.js'
 import { addressBack } from '../../../services/address-navigation.js'
 import { useCommercePage } from '../../../services/commerce-page.js'

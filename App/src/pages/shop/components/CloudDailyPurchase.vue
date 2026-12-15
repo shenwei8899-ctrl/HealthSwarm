@@ -1,12 +1,12 @@
 <script setup>
-import FoodImageSlot from './FoodImageSlot.vue'
+import FoodImageSlot from '../../../components/FoodImageSlot.vue'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { onShow } from '@dcloudio/uni-app'
-import AppNavBar from './AppNavBar.vue'
-import CloudMealPurchase from './CloudMealPurchase.vue'
-import { request } from '../services/request.js'
-import { getSession } from '../services/session.js'
-import { storageContext } from '../services/storage.js'
+import AppNavBar from '../../../components/AppNavBar.vue'
+import CloudMealPurchase from '../../../components/CloudMealPurchase.vue'
+import { request } from '../../../services/request.js'
+import { getSession } from '../../../services/session.js'
+import { storageContext } from '../../../services/storage.js'
 const props = defineProps({ route: Object })
 const arrangement = ref(null), included = ref(['breakfast', 'lunch', 'dinner']), error = ref('')
 const names = { breakfast: '早餐', lunch: '午餐', dinner: '晚餐' }

@@ -1,4 +1,4 @@
-import { request } from './request.js'
+import { request } from '../../../services/request.js'
 export const indicatorFields={weight:['weight'],blood_glucose:['glucose'],blood_pressure:['systolic','diastolic'],blood_lipids:['tc','tg','hdl','ldl']}
 export function summarizeMeasurements(records,kind){
   if(!indicatorFields[kind])throw new Error('请选择有效指标')

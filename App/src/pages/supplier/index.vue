@@ -7,7 +7,7 @@ import { commerce } from '../../services/commerce.js'
 import { sessionRevision } from '../../services/session.js'
 import { newHealthRequestId } from '../../services/health-request-id.js'
 import { regionColumns } from '../../services/address-model.js'
-import { createPartnerApplication, partnerTypes } from '../../services/partner-application.js'
+import { createPartnerApplication, partnerTypes } from './services/partner-application.js'
 
 const draft = createPartnerApplication({ client: commerce, context: sessionRevision, newId: newHealthRequestId, reactive })
 const state = draft.state

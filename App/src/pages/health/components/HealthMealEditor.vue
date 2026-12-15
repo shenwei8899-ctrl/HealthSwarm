@@ -1,6 +1,6 @@
 <script setup>
 import { ref } from 'vue'
-import { newHealthRequestId } from '../services/health-task-flow.js'
+import { newHealthRequestId } from '../../../services/health-task-flow.js'
 const props = defineProps({ meal: { type: Object, required: true }, disabled: Boolean, coarse: Boolean, recipes: { type: Array, default: () => [] } })
 const emit = defineEmits(['search'])
 const query = ref(''), mapping = ref(-1)
@@ -59,7 +59,7 @@ function mapRecipe(recipe) {
  </view>
 </template>
 <style scoped>
-@import "../styles/disclosure-chevron.css";
+@import "../../../styles/disclosure-chevron.css";
 .meal-editor{display:flex;flex-direction:column;gap:22rpx}.editor-time{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:12rpx;padding:8rpx 20rpx;background:#fff;border:1rpx solid #e7ebf2;border-radius:22rpx;font-size:27rpx}.editor-time .time-value{min-height:44px;display:flex;align-items:center;gap:10rpx}.editor-time .disclosure-chevron{color:#65728c}.meal-item{padding:22rpx;background:#fff;border:1rpx solid #e7ebf2;border-radius:26rpx;display:flex;flex-direction:column;gap:18rpx}.item-heading{display:flex;justify-content:space-between;align-items:center;font-size:28rpx;font-weight:500}.item-heading label{display:flex;align-items:center;gap:14rpx;min-height:44px;font-weight:400;color:#65728c}.meal-editor .field-input{width:100%;box-sizing:border-box;min-height:44px;margin:0;border:1rpx solid #e5eaf1;border-radius:16rpx;background:#fafbfc;font-size:28rpx;padding:16rpx 20rpx}.editor-portions{display:flex;gap:10rpx}.editor-portions button{flex:1;min-height:44px;min-width:0;padding:10rpx 4rpx;border:1rpx solid #e7ebf2;background:#f7f8fa;border-radius:16rpx;font-size:26rpx;color:#65728c}.editor-portions .active{border-color:#74b2ff;color:#0674ed;background:#f2f7ff}.editor-row{display:flex;gap:16rpx}.editor-row>label{flex:1;min-width:0;font-size:26rpx;color:#65728c;line-height:1.6}.editor-row input{margin-top:10rpx!important}.recipe-link{display:flex;justify-content:space-between;align-items:center;min-height:44px;width:100%;font-size:27rpx;color:#65728c}.recipe-link>text:last-child{color:#0674ed}.recipe-choice{display:flex;flex-direction:column;gap:14rpx;border-top:1rpx solid #edf0f5;padding-top:18rpx}.recipe-search{display:flex;align-items:center;gap:18rpx}.recipe-search input{flex:1;min-width:0}.recipe-choice button{display:flex;justify-content:space-between;align-items:center;min-height:44px;text-align:left;font-size:27rpx;color:#0674ed}.add-dish{min-height:44px;border:1rpx solid #c6d9f4;border-radius:999rpx;font-size:28rpx;color:#0674ed;width:100%;background:#fff}.editor-note{display:block;font-size:25rpx;color:#65728c;line-height:1.6;text-align:left}.meal-editor button[disabled]{opacity:.45}
 @media(max-width:350px){.editor-time,.editor-row>label,.editor-portions button,.editor-note{font-size:12px}.meal-editor .field-input,.recipe-link,.recipe-choice button{font-size:14px}}
 </style>

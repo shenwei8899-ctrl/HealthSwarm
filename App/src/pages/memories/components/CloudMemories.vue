@@ -1,10 +1,10 @@
 <script setup>
 import { ref } from 'vue'
 import { onShow,onHide,onUnload } from '@dcloudio/uni-app'
-import AppNavBar from './AppNavBar.vue'
-import { request } from '../services/request.js'
-import { scopedStorage,storageContext } from '../services/storage.js'
-import { newHealthRequestId } from '../services/health-task-flow.js'
+import AppNavBar from '../../../components/AppNavBar.vue'
+import { request } from '../../../services/request.js'
+import { scopedStorage,storageContext } from '../../../services/storage.js'
+import { newHealthRequestId } from '../../../services/health-task-flow.js'
 const memories=ref([]),busy=ref(false),error=ref(''),pending=ref(null),nextCursor=ref(null)
 let epoch=0
 async function load(more=false){

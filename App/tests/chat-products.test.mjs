@@ -28,7 +28,7 @@ test('商品规格保留数值含义并去掉无意义的小数零',()=>{
 
 test('对话商品卡和详情不展示商城长篇说明，购买使用今日餐单采购面板',()=>{
  const card=parseSfc(readFileSync(new URL('../src/components/ConversationFoodPackages.vue',import.meta.url),'utf8')).descriptor.template.content
- const detail=parseSfc(readFileSync(new URL('../src/components/ConversationPackagePurchase.vue',import.meta.url),'utf8')).descriptor.template.content
+ const detail=parseSfc(readFileSync(new URL('../src/pages/shop/components/ConversationPackagePurchase.vue',import.meta.url),'utf8')).descriptor.template.content
  assert.match(card,/FoodImageSlot[\s\S]*offer\.name/)
  assert.doesNotMatch(card,/offer\.(?:note|product_description|recommendation_reason)/)
  assert.doesNotMatch(detail,/offer\.(?:note|product_description|recommendation_reason)/)

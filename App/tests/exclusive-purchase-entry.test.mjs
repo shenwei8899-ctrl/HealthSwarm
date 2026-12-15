@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {ref,computed,reactive,watch} from 'vue'
-import {createExclusivePlanBrowser,exclusiveBrowseState} from '../src/services/exclusive-plan-browser.js'
+import {createExclusivePlanBrowser,exclusiveBrowseState} from '../src/pages/exclusive-plans/services/exclusive-plan-browser.js'
 
 function page({purchase=true,denied=false}={}) {
   const calls=[],hooks={}

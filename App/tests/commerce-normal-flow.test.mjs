@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createCommerceClient } from '../src/services/commerce-client.js'
-import { makeCommerceMealRecord } from '../src/services/commerce-meal-record.js'
+import { makeCommerceMealRecord } from '../src/pages/scan/services/commerce-meal-record.js'
 
 function fixture(){
   const storage=new Map(),calls=[]

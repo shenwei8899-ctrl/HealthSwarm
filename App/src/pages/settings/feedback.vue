@@ -5,7 +5,7 @@ import AppNavBar from '../../components/AppNavBar.vue'
 import { accountSettings } from '../../services/account-settings.js'
 import { sessionRevision } from '../../services/session.js'
 import { newHealthRequestId } from '../../services/health-request-id.js'
-import { createFeedbackDraft } from '../../services/product-feedback-draft.js'
+import { createFeedbackDraft } from './services/product-feedback-draft.js'
 const draft=createFeedbackDraft({client:accountSettings,newId:newHealthRequestId,context:sessionRevision,reactive})
 const form=draft.state,own=sessionRevision()
 let alive=true

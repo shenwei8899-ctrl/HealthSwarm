@@ -92,7 +92,7 @@ test('the current tier and unknown values never create a transition', () => {
 })
 
 function cardView(props) {
-  const source=readFileSync(new URL('../src/components/ExclusivePlanDeck.vue',import.meta.url),'utf8')
+  const source=readFileSync(new URL('../src/pages/exclusive-plans/components/ExclusivePlanDeck.vue',import.meta.url),'utf8')
   const script=source.match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .*$/gm,'')
   const setup=new Function('defineProps','defineEmits','planTierNames','planTierReferencePrices','planTierReferenceRanges','Vue','const {reactive,nextTick}=Vue;const onUnmounted=()=>{};'+script+';return {tierArt,tierCopy,artState,artLoaded,artError}')
     (()=>{},()=>()=>{},planTierNames,planTierReferencePrices,planTierReferenceRanges,Vue)

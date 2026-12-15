@@ -1,4 +1,4 @@
-import {createJournalDraft,journalDraftMeal,journalMealLabels} from '../../services/diet-journal-presentation.js'
+import {createJournalDraft,journalDraftMeal,journalMealLabels} from './services/diet-journal-presentation.js'
 import {sortMealRecords} from '../../services/meal-record-entry.js'
 import {storageContext} from '../../services/storage.js'
 

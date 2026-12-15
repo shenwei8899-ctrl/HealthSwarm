@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createCloudMealSaver,personalMeal,readDietRecord,portionNote } from '../src/services/cloud-meals.js'
-import { summarizeMeasurements,readMeasurements } from '../src/services/cloud-indicators.js'
+import { summarizeMeasurements,readMeasurements } from '../src/pages/indicators/services/cloud-indicators.js'
 import { chatMessages } from '../src/services/cloud-chat.js'
 import { createHealthTaskFlow } from '../src/services/health-task-flow.js'
 const ids={m:'11111111-1111-4111-8111-111111111111',t:'22222222-2222-4222-8222-222222222222',r:'33333333-3333-4333-8333-333333333333'}

@@ -1,5 +1,5 @@
 <script setup>
-import CloudRecipe from '../../components/CloudRecipe.vue'
+import CloudRecipe from './components/CloudRecipe.vue'
 const cloudRecipeRoute=ref(null)
 import AppNavBar from '../../components/AppNavBar.vue'
 import DishNutritionCard from '../../components/DishNutritionCard.vue'

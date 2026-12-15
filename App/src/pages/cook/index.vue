@@ -1,5 +1,5 @@
 <script setup>
-import CommerceCooking from '../../components/CommerceCooking.vue'
+import CommerceCooking from './components/CommerceCooking.vue'
 import CommerceAccess from '../../components/CommerceAccess.vue'
 const commerceOrderId=ref(''),commerceFlow=ref(false)
 onLoad(o=>{commerceFlow.value=o.commerce==='1';commerceOrderId.value=o.id||''})

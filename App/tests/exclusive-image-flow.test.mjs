@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import {createExclusiveImageFlow} from '../src/services/exclusive-image-flow.js'
+import {createExclusiveImageFlow} from '../src/pages/exclusive-plans/services/exclusive-image-flow.js'
 
 const selection={groupId:'group',tier:'economy',dayNo:1}
 function setup(send){

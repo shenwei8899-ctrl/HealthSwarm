@@ -67,7 +67,7 @@ test('stale profile sources create the next saved version and reopening does not
 
 test('automatic generation does not require a commerce member and the saved meal contains its purchase panel',()=>{
   const chat=readFileSync(new URL('../src/components/CloudNutritionChat.vue',import.meta.url),'utf8')
-  const detail=readFileSync(new URL('../src/components/CloudMealDetail.vue',import.meta.url),'utf8')
+  const detail=readFileSync(new URL('../src/pages/shop/components/CloudMealDetail.vue',import.meta.url),'utf8')
   assert.doesNotMatch(chat,/beforeStart:\s*\(\)\s*=>\s*commerce\.connect/)
   assert.match(detail,/<CloudMealPurchase\b/)
   assert.doesNotMatch(detail,/查看本餐采购清单|function purchase\(/)
@@ -208,7 +208,7 @@ test('saved meal viewing does not depend on a commerce login',()=>{
   const page=readFileSync(new URL('../src/pages/shop/index.vue',import.meta.url),'utf8')
   assert.match(page,/<CloudMealDetail v-else-if="!isMockMode/)
   assert.match(page,/<CommerceAccess v-else/)
-  const detail=readFileSync(new URL('../src/components/CloudMealDetail.vue',import.meta.url),'utf8')
+  const detail=readFileSync(new URL('../src/pages/shop/components/CloudMealDetail.vue',import.meta.url),'utf8')
   assert.ok(!detail.includes('commerce.session'))
   assert.ok(detail.includes('/meals/'))
 })

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createPartnerApplication, partnerPolicyVersion } from '../src/services/partner-application.js'
+import { createPartnerApplication, partnerPolicyVersion } from '../src/pages/supplier/services/partner-application.js'
 import { createCommerceClient } from '../src/services/commerce-client.js'
 import { readFileSync } from 'node:fs'
 import { ref, reactive, computed } from 'vue'

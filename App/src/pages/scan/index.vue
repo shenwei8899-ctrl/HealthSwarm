@@ -3,7 +3,7 @@ import CloudMealCapture from '../../components/CloudMealCapture.vue'
 import { isMockMode } from '../../services/config.js'
 const cloudRoute=ref({});
 onLoad(options=>{cloudRoute.value=options})
-import CommerceMealRecord from '../../components/CommerceMealRecord.vue'
+import CommerceMealRecord from './components/CommerceMealRecord.vue'
 import CommerceAccess from '../../components/CommerceAccess.vue'
 const commerceOrderId=ref(''),commerceFlow=ref(false)
 onLoad(o=>{commerceFlow.value=o.commerce==='1';commerceOrderId.value=o.id||''})

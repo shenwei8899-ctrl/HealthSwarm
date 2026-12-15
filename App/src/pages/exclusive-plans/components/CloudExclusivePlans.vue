@@ -1,10 +1,10 @@
 <script setup>
 import { computed, reactive, ref } from 'vue'
 import { onShow, onHide, onUnload } from '@dcloudio/uni-app'
-import AppNavBar from './AppNavBar.vue'
-import AppIcon from './AppIcon.vue'
+import AppNavBar from '../../../components/AppNavBar.vue'
+import AppIcon from '../../../components/AppIcon.vue'
 import ExclusivePlanDeck from './ExclusivePlanDeck.vue'
-import { createExclusivePlanClient, exclusivePlanState, planTiers } from '../services/exclusive-planning.js'
+import { createExclusivePlanClient, exclusivePlanState, planTiers } from '../../../services/exclusive-planning.js'
 
 async function open() { await client.open() }
 async function startPlan() { await client.act('ensure') }

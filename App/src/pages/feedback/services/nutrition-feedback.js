@@ -1,8 +1,8 @@
-import { isMockMode } from './config.js'
-import { callApiAdapter } from './index.js'
-import { storageContext } from './storage.js'
-import { confirmedFor, recordsOn } from '../utils/feedback.js'
-import { planningMembers, mealContext } from '../utils/meal-context.js'
+import { isMockMode } from '../../../services/config.js'
+import { callApiAdapter } from '../../../services/index.js'
+import { storageContext } from '../../../services/storage.js'
+import { confirmedFor, recordsOn } from '../../../utils/feedback.js'
+import { planningMembers, mealContext } from '../../../utils/meal-context.js'
 
 export async function nutritionFeedback(profile, records, { scope='all',date,meal } = {}) {
   const confirmed=recordsOn(confirmedFor(records,scope),date).filter(record=>record.meal===meal)

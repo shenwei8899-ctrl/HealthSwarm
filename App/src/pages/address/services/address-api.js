@@ -1,7 +1,7 @@
-import { commerce } from './commerce.js'
-import { isMockMode } from './config.js'
-import { mockService } from './mock.js'
-import { scopedStorage } from './storage.js'
+import { commerce } from '../../../services/commerce.js'
+import { isMockMode } from '../../../services/config.js'
+import { mockService } from '../../../services/mock.js'
+import { scopedStorage } from '../../../services/storage.js'
 const demoKey = 'frontend-addresses-v1'
 export const addressApi = {
   async book() {

@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {ref,computed,reactive,watch,nextTick} from 'vue'
-import {createExclusivePlanBrowser,exclusiveBrowseState} from '../src/services/exclusive-plan-browser.js'
+import {createExclusivePlanBrowser,exclusiveBrowseState} from '../src/pages/exclusive-plans/services/exclusive-plan-browser.js'
 import {selectedDay,dayMeals,validPlanRoute} from '../src/services/plan-presentation.js'
 import {ingredientCopy} from '../src/utils/dish-commerce-presentation.js'
 
@@ -31,7 +31,7 @@ function setup() {
   }
   const text=readFileSync(new URL('../src/pages/exclusive-plans/detail.vue',import.meta.url),'utf8')
   const script=text.match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .*$/gm,'')
-  const page=new Function('deps',`const {${Object.keys(deps)}}=deps;${script};return {load,plan,period,dayNo,mealType,meal,panel,panelRecipe,selectedDishId,ingredientGroups,ingredientSummary,visible,selectDay,selectMeal,openRecipe,openIngredients,closePanel,purchase}`)(deps)
+  const page=new Function('deps',`const {${Object.keys(deps)}}=deps;${script};return {load,plan,period,dayNo,mealType,meal,panel,panelRecipe,selectedDishId,ingredientGroups,ingredientSummary,alternativeLabel,visible,selectDay,selectMeal,openRecipe,openIngredients,closePanel,purchase}`)(deps)
   hooks.load({group_id:'saved-group',tier:'standard'});page.visible.value=true
   return {...page,fixture,hooks,navigations,invalidate(){current=false;clear()}}
 }
@@ -70,4 +70,16 @@ test('hiding, reloading or invalidating a plan dismisses its panel and discards 
 test('purchase continues to use the entire saved plan regardless of the selected day or meal',async()=>{
   const p=setup();await p.load();await p.selectDay(7);p.selectMeal('lunch');p.purchase()
   assert.deepEqual(p.navigations,['/pages/exclusive-plans/detail?group_id=saved-group&tier=standard&purchase=1'])
+})
+test('alternative dish renders lightweight member replacement label in meal list and ingredient groups',async()=>{
+  const p=setup()
+  p.fixture.days[0].meals.push({
+    id:'lunch-alt-1',meal_type:'lunch',recipe_name:'番茄豆腐',ingredients:['豆腐 200g'],steps:['炖煮。'],
+    alternative_for:['mom'],alternative_for_names:['妈妈'],replaces_recipe_name:'午餐1',recipe_snapshot:{},
+  })
+  await p.load();p.selectMeal('lunch')
+  assert.equal(p.alternativeLabel(p.meal.value.dishes[0]),'')
+  assert.equal(p.alternativeLabel(p.meal.value.dishes[1]),'妈妈替代菜')
+  p.openIngredients()
+  assert.deepEqual(p.ingredientGroups.value.map(g=>g.altLabel),['','妈妈替代菜'])
 })

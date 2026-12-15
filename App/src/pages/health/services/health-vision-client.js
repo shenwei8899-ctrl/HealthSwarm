@@ -1,9 +1,9 @@
-import { request, uploadHealthFile } from './request.js'
-import { sessionRevision } from './session.js'
-import { scopedStorage } from './storage.js'
-import { newHealthRequestId } from './health-task-flow.js'
-import { mealInput } from './health-meal-input.js'
-import { readDietRecord } from './cloud-meals.js'
+import { request, uploadHealthFile } from '../../../services/request.js'
+import { sessionRevision } from '../../../services/session.js'
+import { scopedStorage } from '../../../services/storage.js'
+import { newHealthRequestId } from '../../../services/health-task-flow.js'
+import { mealInput } from '../../../services/health-meal-input.js'
+import { readDietRecord } from '../../../services/cloud-meals.js'
 
 const root = '/api/health/v1'
 const copy = value => JSON.parse(JSON.stringify(value))

@@ -1,5 +1,5 @@
-import { dishTitle } from '../utils/meal-presentation.js'
-import { recipeCover } from '../utils/recipe-cover.js'
+import { dishTitle } from '../../../utils/meal-presentation.js'
+import { recipeCover } from '../../../utils/recipe-cover.js'
 const mealNames = { breakfast: '早餐', lunch: '午餐', dinner: '晚餐' }
 const dayMs = 86400000
 

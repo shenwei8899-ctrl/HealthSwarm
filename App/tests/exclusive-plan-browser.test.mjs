@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import {reactive,nextTick} from 'vue'
-import {createExclusivePlanBrowser,exclusiveBrowseState} from '../src/services/exclusive-plan-browser.js'
+import {createExclusivePlanBrowser,exclusiveBrowseState} from '../src/pages/exclusive-plans/services/exclusive-plan-browser.js'
 const target={familyId:'family',groupId:'group',tier:'standard'}
 function harness(){
  let account='A',fail=null,release=null

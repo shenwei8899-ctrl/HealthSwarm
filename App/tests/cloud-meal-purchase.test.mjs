@@ -454,7 +454,7 @@ test('daily summary clears former account dishes before awaiting a new read',asy
   const deps={exclusiveDeliveryPreview,useReplySelection,replyQuote,ref,computed,watch,referenceIngredientLabel,referenceGapDetail,defineEmits:()=>()=>{},defineExpose:()=>{},onMounted:fn=>hooks.mount=fn,onShow:fn=>hooks.show=fn,onUnmounted:fn=>hooks.unmount=fn,
     defineProps:()=>({route}),storageContext:()=>scope,getSession:()=>({householdId:scope}),
     request:async()=>answer?{data:answer}:new Promise(resolve=>{release=resolve})}
-  const source=readFileSync(new URL('../src/components/CloudDailyPurchase.vue',import.meta.url),'utf8')
+  const source=readFileSync(new URL('../src/pages/shop/components/CloudDailyPurchase.vue',import.meta.url),'utf8')
     .match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .*$/gm,'')
   const f=new Function('deps',`const {${Object.keys(deps).join(',')}}=deps;${source};return {load,arrangement,error}`)(deps)
   await f.load();assert.equal(f.arrangement.value.meals[0].dishes[0].name,'前账号菜品')

@@ -2,7 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import {readFileSync} from 'node:fs'
 import {reactive,nextTick} from 'vue'
-const source=readFileSync(new URL('../src/components/ExclusivePlanDeck.vue',import.meta.url),'utf8').match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .*$/gm,'')
+const source=readFileSync(new URL('../src/pages/exclusive-plans/components/ExclusivePlanDeck.vue',import.meta.url),'utf8').match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .*$/gm,'')
 function harness(){
  let dispose;const logs=[]
  const page=new Function('reactive','nextTick','onUnmounted','defineProps','defineEmits','console',source+';return {artState,artLoaded,artError}')

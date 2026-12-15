@@ -3,7 +3,7 @@ import { computed, reactive, ref } from 'vue'
 import { onLoad, onShow, onHide, onUnload } from '@dcloudio/uni-app'
 import DietStageGoalForm from './components/DietStageGoalForm.vue'
 import AppNavBar from '../../components/AppNavBar.vue'
-import { createDietStageClient, currentStageWeek, stageWeekEnd, dietStageState, stageGoalOptions } from '../../services/diet-stage-client.js'
+import { createDietStageClient, currentStageWeek, stageWeekEnd, dietStageState, stageGoalOptions } from './services/diet-stage-client.js'
 import { sessionRevision } from '../../services/session.js'
 
 const state = reactive(dietStageState()), client = createDietStageClient({ state })

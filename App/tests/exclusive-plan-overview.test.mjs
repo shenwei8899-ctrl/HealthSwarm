@@ -13,7 +13,7 @@ function overview(errorCode = 'consent_required') {
     createPlanConsent: () => ({ load: async () => calls.push('load'), accept: async () => { calls.push('accept'); return true }, stop: () => calls.push('consent-stop') }),
     onShow: fn => { hooks.show = fn }, onHide: fn => { hooks.hide = fn }, onUnload: fn => { hooks.unload = fn },
   }
-  const source = readFileSync(new URL('../src/components/CloudExclusivePlans.vue', import.meta.url), 'utf8')
+  const source = readFileSync(new URL('../src/pages/exclusive-plans/components/CloudExclusivePlans.vue', import.meta.url), 'utf8')
   const script = source.match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .*$/gm, '')
   const page = new Function('deps', `const {${Object.keys(deps)}}=deps;${script};return {open,startPlan,active,detail,cardAction}`)(deps)
   return { ...page, calls, hooks, source, state }

@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createDietStageClient, dietStageState, currentStageWeek, stageEntryUrl } from '../src/services/diet-stage-client.js'
+import { createDietStageClient, dietStageState, currentStageWeek, stageEntryUrl } from '../src/pages/health/services/diet-stage-client.js'
 
 function fixture(send) {
   const state = dietStageState(), data = new Map()
@@ -132,7 +132,7 @@ test('a failed generation cannot return the previous task as a new result',async
  assert.equal(await f.client.generate('draft'),undefined);assert.equal(f.state.error,'失败')
 })
 test('end dates display the last included day across month and year boundaries',async()=>{
- const {stageWeekEnd}=await import('../src/services/diet-stage-client.js')
+ const {stageWeekEnd}=await import('../src/pages/health/services/diet-stage-client.js')
  assert.equal(stageWeekEnd('2026-12-09'),'12.08');assert.equal(stageWeekEnd('2027-01-01'),'12.31')
 })
 

@@ -5,7 +5,7 @@ import AppNavBar from '../../components/AppNavBar.vue'
 import AppIcon from '../../components/AppIcon.vue'
 import { request } from '../../services/request.js'
 import { getSession, sessionRevision } from '../../services/session.js'
-import { qrcodeFile, drawReferralPoster } from '../../services/referral-poster.js'
+import { qrcodeFile, drawReferralPoster } from './services/referral-poster.js'
 
 const cover='/pages/referral/static/invite-meal.jpg'
 const instance=getCurrentInstance()

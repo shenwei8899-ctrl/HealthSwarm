@@ -1,6 +1,6 @@
-import { request } from './request.js'
-import { getSession } from './session.js'
-import { storageContext } from './storage.js'
+import { request } from '../../../services/request.js'
+import { getSession } from '../../../services/session.js'
+import { storageContext } from '../../../services/storage.js'
 
 export function mealArchiveState() {
   return { plans: [], plan: null, nextBefore: null, busy: false, error: '' }

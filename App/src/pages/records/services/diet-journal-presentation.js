@@ -1,5 +1,5 @@
-import { mealDay, mealLabels } from './cloud-meals.js'
-import { newHealthRequestId } from './health-request-id.js'
+import { mealDay, mealLabels } from '../../../services/cloud-meals.js'
+import { newHealthRequestId } from '../../../services/health-request-id.js'
 
 export const journalMealLabels = { ...mealLabels, unknown: '未注明' }
 export const coarsePortions = ['少量', '一般', '较多', '不确定']

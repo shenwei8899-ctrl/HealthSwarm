@@ -1,16 +1,16 @@
 <script setup>
-import FoodImageSlot from './FoodImageSlot.vue'
-import MealPurchaseSheet from './MealPurchaseSheet.vue'
-import MealPurchasePanel from './MealPurchasePanel.vue'
+import FoodImageSlot from '../../../components/FoodImageSlot.vue'
+import MealPurchaseSheet from '../../../components/MealPurchaseSheet.vue'
+import MealPurchasePanel from '../../../components/MealPurchasePanel.vue'
 import { ref, computed, onMounted, onUnmounted } from 'vue'
 import { onShow } from '@dcloudio/uni-app'
-import AppNavBar from './AppNavBar.vue'
-import { request } from '../services/request.js'
-import { commerce } from '../services/commerce.js'
-import { openAddressPicker } from '../services/address-navigation.js'
-import { resolveCheckoutAddress } from '../services/address-model.js'
-import { storageContext } from '../services/storage.js'
-import { packagePrice, packageSpec } from '../utils/package-presentation.js'
+import AppNavBar from '../../../components/AppNavBar.vue'
+import { request } from '../../../services/request.js'
+import { commerce } from '../../../services/commerce.js'
+import { openAddressPicker } from '../../../services/address-navigation.js'
+import { resolveCheckoutAddress } from '../../../services/address-model.js'
+import { storageContext } from '../../../services/storage.js'
+import { packagePrice, packageSpec } from '../../../utils/package-presentation.js'
 const props=defineProps({route:Object})
 const offer=ref(null),publication=ref(null),address=ref(null),slots=ref([]),slotId=ref(0)
 const busy=ref(false),error=ref(''),checkoutOpen=ref(false),quote=ref(null),orderSn=ref(''),pending=ref(false)

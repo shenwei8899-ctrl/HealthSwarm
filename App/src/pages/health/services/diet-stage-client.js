@@ -1,7 +1,7 @@
-import { request } from './request.js'
-import { sessionRevision } from './session.js'
-import { scopedStorage, storageContext } from './storage.js'
-import { newHealthRequestId } from './health-request-id.js'
+import { request } from '../../../services/request.js'
+import { sessionRevision } from '../../../services/session.js'
+import { scopedStorage, storageContext } from '../../../services/storage.js'
+import { newHealthRequestId } from '../../../services/health-request-id.js'
 
 export const stageGoalOptions = ['规律三餐', '增加在家用餐', '增加蔬菜搭配', '增加蒸煮菜品', '丰富食物种类']
 export function dietStageState() {

@@ -1,11 +1,11 @@
 <script setup>
 import { computed,ref } from 'vue'
 import { onShow,onHide,onUnload } from '@dcloudio/uni-app'
-import AppNavBar from './AppNavBar.vue'
-import AppIcon from './AppIcon.vue'
-import { request } from '../services/request.js'
-import { storageContext } from '../services/storage.js'
-import { mealDay,mealLabels,feedbackUrl } from '../services/cloud-meals.js'
+import AppNavBar from '../../../components/AppNavBar.vue'
+import AppIcon from '../../../components/AppIcon.vue'
+import { request } from '../../../services/request.js'
+import { storageContext } from '../../../services/storage.js'
+import { mealDay,mealLabels,feedbackUrl } from '../../../services/cloud-meals.js'
 const members=ref([]),scope=ref('all'),view=ref('当餐'),date=ref(mealDay(new Date().toISOString())),days=ref(7),meal=ref('dinner'),records=ref([]),analyses=ref([]),periods=ref([]),busy=ref(false),error=ref('')
 const current=computed(()=>records.value.filter(r=>mealDay(r.snapshot.meal.eaten_at)===date.value&&r.snapshot.meal.meal_type===meal.value&&(scope.value==='all'||scope.value===r.member_id)))
 const name=id=>{const m=members.value.find(m=>m.id===id);const label=m?.display_name||m?.name||'';return label&&!/^微信用户[_-]/.test(label)?label:(m?.relationship_label==='本人'||m?.is_owner?'我':m?.relationship_label||'家庭成员')}
@@ -83,7 +83,7 @@ onShow(load);onHide(hide);onUnload(hide)
  </view>
 </template>
 <style>
-@import "../styles/disclosure-chevron.css";
+@import "../../../styles/disclosure-chevron.css";
 .df40{background-color:#f5f6fa;background-image:radial-gradient(ellipse at 0% 0%,rgba(125,174,255,.44),transparent 70%),radial-gradient(ellipse at 100% 0%,rgba(206,178,245,.38),transparent 76%);background-size:100% 490rpx;background-repeat:no-repeat;color:#35343f;font-family:"PingFang SC","Microsoft YaHei",sans-serif}
 .df39{padding:28rpx 4rpx 30rpx}.df34{font-size:44rpx;line-height:1.45;letter-spacing:1rpx}.df15{margin-top:12rpx;font-size:25rpx;color:#74717f;line-height:1.6}
 .df24{padding:24rpx 26rpx 0;border:1px solid rgba(255,255,255,.9);border-radius:32rpx;background:linear-gradient(180deg,rgba(255,255,255,.45),rgba(255,255,255,.96));}.df13{display:flex;justify-content:space-between;gap:12rpx;padding-bottom:22rpx}.df13 picker{flex:1;min-width:0}.df37{display:flex;gap:18rpx;min-height:86rpx}.df12{display:flex;width:74rpx;height:78rpx;background:#eeeaf7;border-radius:22rpx;color:#7e708e}.df7{display:flex;gap:14rpx;font-size:34rpx;white-space:nowrap;line-height:1.4}.df17{font-size:26rpx;color:#8e879a}.df10{margin-top:6rpx;font-size:23rpx;color:#74717f}

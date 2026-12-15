@@ -233,7 +233,7 @@ function packagePage() {
     createOrder:async()=>{calls.push('create');pending={intent:'original'};throw new Error('unknown order')},retryOrder:async()=>{calls.push('recover');pending=null;return {order_sn:'original-order'}}}
   const deps={computed,ref,packageSpec,resolveCheckoutAddress,defineProps:()=>({route:{conversation:'request',offer:'signed-offer'}}),onMounted(){},onShow(){},onUnmounted(){},storageContext:()=>scope,commerce,
     request:async options=>{calls.push(options.method||'GET');if(release)await release;return {data:options.method==='POST'?{package:{package_sn:'package',package_version:1,status:'available'}}:{offers:[offer]}}}}
-  const code=readFileSync(new URL('../src/components/ConversationPackagePurchase.vue',import.meta.url),'utf8').match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .*$/gm,'')
+  const code=readFileSync(new URL('../src/pages/shop/components/ConversationPackagePurchase.vue',import.meta.url),'utf8').match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .*$/gm,'')
   const page=new Function('deps',`const {${Object.keys(deps)}}=deps;${code};return {load,checkout,submit,slots,quote,pending,error,offer,busy,canSubmit,products}`)(deps)
   return {page,calls,redirects,confirm:()=>failConfirm=false,invalidExpiry:()=>expires='invalid',validExpiry:()=>expires=new Date(Date.now()+60000).toISOString(),invalidAmounts:()=>amounts={...amounts,goods_amount_cent:null},switch:()=>scope='other',delay:p=>release=p}
 }

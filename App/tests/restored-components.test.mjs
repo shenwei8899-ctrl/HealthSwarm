@@ -3,8 +3,8 @@ import { PLAN_DELIVERY_TIMES, deliverySlotTime } from '../src/services/meal-comm
 import {ensureMealItemIds,createCapturePortionDraft,confirmCapturePortions,selectedIntakeDishes,captureIntakeSummary} from '../src/services/meal-item-intake.js'
 import { useReplySelection } from '../src/composables/use-reply-selection.js'
 import { replyQuote } from '../src/utils/reply-selection.js'
-import { journalPageState, createJournalPageClient } from '../src/services/diet-journal-page.js'
-import { journalWeek, journalMealLabels, quantityText, recordSource } from '../src/services/diet-journal-presentation.js'
+import { journalPageState, createJournalPageClient } from '../src/pages/records/services/diet-journal-page.js'
+import { journalWeek, journalMealLabels, quantityText, recordSource } from '../src/pages/records/services/diet-journal-presentation.js'
 import {captureUiKey,mealTime,sortMealRecords} from '../src/services/meal-record-entry.js'
 import { createDishSwap, dishSwapState, watchDishSwap } from '../src/services/dish-swap.js'
 import {chatPromptProfileKey} from '../src/services/chat-prompt-profile.js'
@@ -49,7 +49,7 @@ function mount(file,fields,extras={}){
  }
  if(file==='CloudMealPurchase.vue') Object.assign(deps,{defineOptions:()=>{}},addressNavigation(deps.storageContext,deps.uni))
  if(file==='CloudNutritionChat.vue')deps.conversationHistory=createConversationHistoryCache({read:deps.readChatSnapshot,context:deps.storageContext})
- const source=readFileSync(new URL(file==='HealthMealJournal.vue'?'../src/pages/records/components/HealthMealJournal.vue':'../src/components/'+file,import.meta.url),'utf8').match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .*$/gm,'')
+ const source=readFileSync(new URL(file==='HealthMealJournal.vue'?'../src/pages/records/components/HealthMealJournal.vue':(file.startsWith('pages/')?'../src/':'../src/components/')+file,import.meta.url),'utf8').match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .*$/gm,'')
  const scope=effectScope();const page=scope.run(()=>new Function('deps',`const {${Object.keys(deps).join(',')}}=deps;${source};return {${fields}}`)(deps))
  return {...page,hooks,dispose(){hooks.unmount?.();hooks.unload?.();scope.stop()}}
 }
@@ -363,9 +363,9 @@ for(const embedded of [false,true])test(`incomplete dishes preserve unknown nutr
  }finally{p.dispose()}
 })
 
-for(const file of ['CloudMealDetail.vue','CloudRecipe.vue'])test(`${file} rereads after same-account foreground and hides revoked content`,async()=>{
+for(const file of ['pages/shop/components/CloudMealDetail.vue','pages/recipe/components/CloudRecipe.vue'])test(`${file} rereads after same-account foreground and hides revoked content`,async()=>{
  let denied=false,reads=0
- const p=mount(file,'load,error,'+(file==='CloudRecipe.vue'?'dish':'meal'),{storageContext:()=> 'same-account',getSession:()=>({householdId:'family'}),defineProps:()=>({route:{arrangement:'arrangement',date:'2026-10-22',version:1,meal:'lunch',dish:'dish'}}),
+ const p=mount(file,'load,error,'+(file==='pages/recipe/components/CloudRecipe.vue'?'dish':'meal'),{storageContext:()=> 'same-account',getSession:()=>({householdId:'family'}),defineProps:()=>({route:{arrangement:'arrangement',date:'2026-10-22',version:1,meal:'lunch',dish:'dish'}}),
   dailyArrangementState,scopedStorage:storage(),newHealthRequestId:()=>requestId,ensureServiceNotice:async()=>({acknowledged:true}),loadCloudProfile:async()=>({}),createDailyArrangementClient:()=>({pause(){},reset(){},dispose(){}}),
   request:async()=>{reads++;if(denied)throw Object.assign(new Error('授权撤回'),{code:403});return {data:{arrangement_id:'arrangement',version:1,meal:{type:'lunch',dishes:[{id:'dish',steps:['合成做法']}],memberNotes:[]}}}}
  })
@@ -380,7 +380,7 @@ test('diet correction authorization loss removes the record and its editable pri
 })
 
 test('member change authorization loss also removes the independently displayed meal snapshot',async()=>{
- const p=mount('CloudMealDetail.vue','load,confirm,meal,error',{
+ const p=mount('pages/shop/components/CloudMealDetail.vue','load,confirm,meal,error',{
   storageContext:()=> 'same-account',getSession:()=>({householdId:'family'}),defineProps:()=>({route:{arrangement:'arrangement',date:'2026-10-22',version:1,meal:'lunch'}}),
   dailyArrangementState,scopedStorage:storage(),newHealthRequestId:()=>requestId,ensureServiceNotice:async()=>({acknowledged:true}),loadCloudProfile:async()=>({}),
   createDailyArrangementClient:({state})=>({load:async()=>{state.arrangement={id:'arrangement',version:1}},changeMembers:async()=>{state.arrangement=null;state.error='授权撤回'},pause(){},reset(){},dispose(){}}),
@@ -390,11 +390,11 @@ test('member change authorization loss also removes the independently displayed 
 })
 
 function gramsEditor(coarse) {
- const source=readFileSync(new URL('../src/components/HealthMealEditor.vue',import.meta.url),'utf8')
+ const source=readFileSync(new URL('../src/pages/health/components/HealthMealEditor.vue',import.meta.url),'utf8')
  const attributes=source.match(/实际克数[\s\S]*?<input\b([^>]+)>/)[1]
  const model=attributes.match(/v-model="([^"]+)"/),display=attributes.match(/:value="([^"]+)"/)
  const handler=attributes.match(/@input="([^"]+)"/)[1]
- return mount('HealthMealEditor.vue',`display:(item)=>(${display?.[1]||model[1]}),input:(item,value)=>{const $event={detail:{value}};${model?model[1]+'=value;':''}${handler}}`,{
+ return mount('pages/health/components/HealthMealEditor.vue',`display:(item)=>(${display?.[1]||model[1]}),input:(item,value)=>{const $event={detail:{value}};${model?model[1]+'=value;':''}${handler}}`,{
   defineProps:()=>({coarse,disabled:false,meal:{items:[]}}),defineEmits:()=>()=>{},
  })
 }
@@ -433,7 +433,7 @@ function feedbackPages({emptyMiddle=false,repeatOffset=false}={}) {
  const rows=Array.from({length:101},(_,i)=>({id:`meal-${i}`,source_version:1,snapshot:{meal:{
   eaten_at:new Date(Date.UTC(2026,9,21-i,4)).toISOString(),meal_type:'dinner',items:[],
  }}}))
- const calls=[],page=mount('CloudDietFeedback.vue','load,date,current,error,records,analyses',{
+ const calls=[],page=mount('pages/feedback/components/CloudDietFeedback.vue','load,date,current,error,records,analyses',{
   mealDay,mealLabels,feedbackUrl:()=>'',storageContext:()=> 'scope',request:async options=>{
    calls.push(jsonClone(options))
    if(options.path.endsWith('/members'))return {data:[{id:member,scopes:['diet_edit']}]}

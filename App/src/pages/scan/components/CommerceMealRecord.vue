@@ -1,12 +1,12 @@
 <script setup>
 import { ref, computed, onMounted } from 'vue'
-import AppNavBar from './AppNavBar.vue'
-import FlowRibbon from './FlowRibbon.vue'
-import { commerce } from '../services/commerce.js'
-import { useCommercePage } from '../services/commerce-page.js'
+import AppNavBar from '../../../components/AppNavBar.vue'
+import FlowRibbon from '../../../components/FlowRibbon.vue'
+import { commerce } from '../../../services/commerce.js'
+import { useCommercePage } from '../../../services/commerce-page.js'
 import { makeCommerceMealRecord } from '../services/commerce-meal-record.js'
-import { getProfile, saveRecord } from '../utils/profile.js'
-import { createPortionDraft, portionOptions } from '../utils/scan-portions.js'
+import { getProfile, saveRecord } from '../../../utils/profile.js'
+import { createPortionDraft, portionOptions } from '../../../utils/scan-portions.js'
 const props=defineProps({id:{type:String,required:true}})
 const context=ref(null),photo=ref(''),draft=ref({oil:'不确定',people:[]}),selectedMembers=ref([]),saved=ref(false)
 const profile=ref(getProfile())

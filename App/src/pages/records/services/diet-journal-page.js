@@ -1,7 +1,7 @@
-import { request } from './request.js'
-import { scopedStorage, storageContext } from './storage.js'
-import { newHealthRequestId } from './health-request-id.js'
-import { mealDay } from './cloud-meals.js'
+import { request } from '../../../services/request.js'
+import { scopedStorage, storageContext } from '../../../services/storage.js'
+import { newHealthRequestId } from '../../../services/health-request-id.js'
+import { mealDay } from '../../../services/cloud-meals.js'
 
 const root = '/api/health/v1'
 const clone = value => JSON.parse(JSON.stringify(value))

@@ -28,7 +28,7 @@ function mount() {
     onMounted:fn=>hooks.mount=fn,onShow:fn=>hooks.show=fn,onUnmounted:fn=>hooks.unmount=fn,
     request:async input=>{calls.push(input.method||'GET');if(!input.method&&readError)throw readError;return {data:input.method==='POST'?{package:{package_sn:'package',package_version:1,status:'available'}}:readData||{request_id:'request',offers:[{...offer}]}}},
     openAddressPicker:args=>{picker=args},uni:{navigateTo:args=>calls.push(['navigate',args.url]),navigateBack:()=>calls.push('back'),reLaunch:args=>calls.push(['relaunch',args.url])}}
-  const script=readFileSync(new URL('../src/components/ConversationPackagePurchase.vue',import.meta.url),'utf8')
+  const script=readFileSync(new URL('../src/pages/shop/components/ConversationPackagePurchase.vue',import.meta.url),'utf8')
     .match(/<script setup>([\s\S]*?)<\/script>/)[1].replace(/^import .*$/gm,'')
   const page=new Function('deps',`const {${Object.keys(deps).join(',')}}=deps;${script};return {load,checkout,selectSlot,chooseAddress,closeCheckout,submit,products,quote,address,slots,error,retryLabel,canSubmit,checkoutOpen,pending,busy,sourceUnavailable,returnToChat}`)(deps)
   return {...page,api,offer,addresses,calls,hooks,failRead:error=>{readError=error},respondWith:data=>{readData=data},selectAddress:id=>picker.onSelected(id),switchAccount:()=>{scope='B'}}

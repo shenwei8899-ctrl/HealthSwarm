@@ -1,7 +1,7 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createAccountSettingsClient } from '../src/services/account-settings-client.js'
-import { createFeedbackDraft } from '../src/services/product-feedback-draft.js'
+import { createFeedbackDraft } from '../src/pages/settings/services/product-feedback-draft.js'
 const id='11111111-1111-4111-8111-111111111111',imageId='22222222-2222-4222-8222-222222222222'
 
 test('account avatar resolves API-relative assets and rejects another account',async()=>{
