@@ -2302,5 +2302,6 @@ async def test_reference_menu_allows_save_after_full_menu_plus_extra_reads():
     assert handler.await_count == 1
     sent = handler.await_args.args[0]
     assert {tool.name for tool in sent.tools} == {"read_reference_recipe", "save_reference_meal_plan"}
-    assert sent.tool_choice is None
+    assert sent.tool_choice == "any"
+    assert "不得改用保存工具" not in sent.system_message.text
     assert response.result == [save_call]
